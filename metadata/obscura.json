@@ -1,0 +1,12 @@
+{
+  "name": "Obscura",
+  "symbol": "OBS",
+  "decimals": 18,
+  "description": "Obscura ($OBS) is a DAI-backed utility and ecosystem token deployed on Arbitrum One with a 0.5% deflationary burn tax.",
+  "image": "ipfs://bafybeiecpsmhrbrw75xd2did3fhwp4ybgetah7lu3v3wy6vgrogarbq2lq",
+  "properties": {
+    "category": "utility",
+    "network": "Arbitrum One",
+    "bonding_curve": "LinearDAI"
+  }
+}

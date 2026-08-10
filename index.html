@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+    <meta charset='UTF-8'>
+    <title>Add OBS Token - Mobile QR</title>
+    <style>
+        body { font-family: sans-serif; text-align: center; margin-top: 50px; background: #121212; color: #fff; }
+        button { background: #3366ff; color: white; border: none; padding: 15px 30px; font-size: 18px; border-radius: 12px; cursor: pointer; font-weight: bold; margin-bottom: 20px; }
+        button:hover { background: #254edb; }
+        p { color: #aaa; font-size: 16px; margin-bottom: 20px; }
+        .qr-container { background: #fff; padding: 20px; display: inline-block; border-radius: 12px; margin-top: 10px; }
+    </style>
+    <script src='https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js'></script>
+</head>
+<body>
+    <h1>Obscura ($OBS) Mobile Injector</h1>
+    <p>Scan the QR code with your phone camera or MetaMask mobile browser:</p>
+    
+    <div class='qr-container' id='qrcode'></div>
+    
+    <div style='margin-top: 30px;'>
+        <button onclick='addOBS()'>Add OBS to MetaMask (Desktop)</button>
+    </div>
+
+    <script>
+        // Generate QR code for the current URL or your cloudshell preview
+        const currentUrl = window.location.href;
+        new QRCode(document.getElementById('qrcode'), {
+            text: currentUrl,
+            width: 220,
+            height: 220,
+            colorDark: '#000000',
+            colorLight: '#ffffff',
+            correctLevel: QRCode.CorrectLevel.H
+        });
+
+        async function addOBS() {
+            if (typeof window.ethereum !== 'undefined') {
+                try {
+                    const success = await window.ethereum.request({
+                        method: 'wallet_watchAsset',
+                        params: {
+                            type: 'ERC20',
+                            options: {
+                                address: '0xD019d92FC1Ec94aE73167A21F949a0c4b8544A29',
+                                symbol: 'OBS',
+                                decimals: 18,
+                                image: 'https://cloudflare-ipfs.com/ipfs/bafybeiecpsmhrbrw75xd2did3fhwp4ybgetah7lu3v3wy6vgrogarbq2lq',
+                            },
+                        },
+                    });
+                    if (success) { alert('Success! OBS added to wallet.'); }
+                } catch (error) { alert('Error: ' + error.message); }
+            } else { alert('Please open this preview in a browser with MetaMask installed.'); }
+        }
+    </script>
+</body>
+</html>

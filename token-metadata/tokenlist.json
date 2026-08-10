@@ -1,0 +1,19 @@
+{
+    "name": "Obscura Token List",
+    "timestamp": "2026-08-10T00:00:00.000Z",
+    "version": {
+        "major": 1,
+        "minor": 0,
+        "patch": 0
+    },
+    "tokens": [
+        {
+            "chainId": 42161,
+            "address": "0xD019d92FC1Ec94aE73167A21F949a0c4b8544A29",
+            "name": "Obscura",
+            "symbol": "OBS",
+            "decimals": 18,
+            "logoURI": "https://cloudflare-ipfs.com/ipfs/bafybeiecpsmhrbrw75xd2did3fhwp4ybgetah7lu3v3wy6vgrogarbq2lq"
+        }
+    ]
+}

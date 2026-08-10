@@ -4,146 +4,92 @@ pragma solidity ^0.8.20;
 import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/access/Ownable.sol";
-import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
 contract Obscura is ERC20, Ownable {
-    uint256 public constant MAX_SUPPLY = 1_000_000_000_000 * 1e18;
-    uint256 public constant BURN_FEE_BPS = 50; // 0.5%
+    uint256 public constant MAX_SUPPLY = 1_000_000_000_000 * 1e18; // 1 Trillion
+    uint256 public constant INITIAL_MINT = 100_000_000_000 * 1e18; // 100 Billion
+    
+    address public constant RECIPIENT = 0xBe53702c6f57aF155410f883f38f92414d39E3d5;
+    address public constant ARBITRUM_DAI = 0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1;
 
-    string public tokenURI;
-    mapping(address => bool) public isFeeExempt;
+    // Linear Bonding Curve Parameters
+    uint256 public constant BASE_PRICE = 1e12; // Base price factor
+    uint256 public constant SLOPE = 1e6;       // Price escalation factor per token
 
-    event TokenURIUpdated(string newURI);
+    mapping(address => bool) private _isFeeExempt;
+    uint256 public transferFeeBps = 50; // 0.5% burn fee
+
+    event TokensPurchased(address indexed buyer, uint256 daiSpent, uint256 tokensMinted);
     event FeeExemptionSet(address indexed account, bool isExempt);
+    event TransferFeeUpdated(uint256 newFeeBps);
 
-    constructor(
-        address initialOwner, 
-        string memory _initialTokenURI
-    ) ERC20("Obscura", "OBS") Ownable(initialOwner) {
-        tokenURI = _initialTokenURI;
-        isFeeExempt[initialOwner] = true;
-        isFeeExempt[address(this)] = true;
+    constructor() ERC20("Obscura", "OBS") Ownable(msg.sender) {
+        // Initial 100 Billion mint to recipient
+        _mint(RECIPIENT, INITIAL_MINT);
+        
+        _isFeeExempt[RECIPIENT] = true;
+        _isFeeExempt[msg.sender] = true;
     }
 
-    function setTokenURI(string memory _newTokenURI) external onlyOwner {
-        tokenURI = _newTokenURI;
-        emit TokenURIUpdated(_newTokenURI);
+    /**
+     * @notice Calculates DAI cost for a specific token amount based on current supply.
+     */
+    function getCostForTokens(uint256 tokenAmount) public view returns (uint256) {
+        uint256 currentSupply = totalSupply();
+        require(currentSupply + tokenAmount <= MAX_SUPPLY, "Obscura: Exceeds max supply limit");
+
+        // Integral cost calculation for linear curve: Price = Base + (Supply * Slope)
+        uint256 startPrice = BASE_PRICE + ((currentSupply * SLOPE) / 1e18);
+        uint256 endPrice = BASE_PRICE + (((currentSupply + tokenAmount) * SLOPE) / 1e18);
+        
+        uint256 averagePrice = (startPrice + endPrice) / 2;
+        return (tokenAmount * averagePrice) / 1e18;
+    }
+
+    /**
+     * @notice Decentralized, permissionless public minting function.
+     * @dev Anyone can buy tokens by approving DAI to this contract.
+     */
+    function buyWithDAI(uint256 tokenAmount) external {
+        require(tokenAmount > 0, "Obscura: Amount must be greater than 0");
+        
+        uint256 daiCost = getCostForTokens(tokenAmount);
+        
+        // Transfer DAI from buyer to recipient
+        bool success = IERC20(ARBITRUM_DAI).transferFrom(msg.sender, RECIPIENT, daiCost);
+        require(success, "Obscura: DAI transfer failed");
+
+        _mint(msg.sender, tokenAmount);
+        emit TokensPurchased(msg.sender, daiCost, tokenAmount);
     }
 
     function setFeeExempt(address account, bool exempt) external onlyOwner {
-        isFeeExempt[account] = exempt;
+        _isFeeExempt[account] = exempt;
         emit FeeExemptionSet(account, exempt);
     }
 
-    function mint(address to, uint256 amount) external onlyOwner {
-        require(totalSupply() + amount <= MAX_SUPPLY, "Obscura: Exceeds MAX_SUPPLY");
-        _mint(to, amount);
+    function setTransferFeeBps(uint256 feeBps) external onlyOwner {
+        require(feeBps <= 500, "Obscura: Fee cannot exceed 5%");
+        transferFeeBps = feeBps;
+        emit TransferFeeUpdated(feeBps);
     }
 
-    function _update(address from, address to, uint256 value) internal override {
-        if (from == address(0) || to == address(0) || isFeeExempt[from] || isFeeExempt[to]) {
-            super._update(from, to, value);
+    function isFeeExempt(address account) external view returns (bool) {
+        return _isFeeExempt[account];
+    }
+
+    function _update(address sender, address recipient, uint256 amount) internal override {
+        if (sender == address(0) || recipient == address(0) || _isFeeExempt[sender] || _isFeeExempt[recipient] || transferFeeBps == 0) {
+            super._update(sender, recipient, amount);
             return;
         }
 
-        uint256 burnAmount = (value * BURN_FEE_BPS) / 10000;
-        uint256 sendAmount = value - burnAmount;
+        uint256 burnAmount = (amount * transferFeeBps) / 10000;
+        uint256 sendAmount = amount - burnAmount;
 
         if (burnAmount > 0) {
-            _burn(from, burnAmount);
+            super._update(sender, address(0), burnAmount);
         }
-        super._update(from, to, sendAmount);
-    }
-}
-
-contract ObscuraThresholdVault is ReentrancyGuard {
-    IERC20 public immutable token;
-    IERC20 public immutable dai;
-    address public immutable bondingCurve;
-    address public immutable recipientWallet;
-    
-    uint256 public constant UNLOCK_THRESHOLD_DAI = 9_000_000_000 * 1e18;
-    bool public unlocked;
-
-    event VaultUnlocked(uint256 daiBalance, uint256 tokensReleased);
-
-    constructor(address _token, address _dai, address _bondingCurve, address _recipient) {
-        token = IERC20(_token);
-        dai = IERC20(_dai);
-        bondingCurve = _bondingCurve;
-        recipientWallet = _recipient;
-    }
-
-    function unlock() external nonReentrant {
-        require(!unlocked, "ObscuraVault: Already unlocked");
-        require(dai.balanceOf(bondingCurve) >= UNLOCK_THRESHOLD_DAI, "ObscuraVault: DAI target not reached");
-
-        unlocked = true;
-        uint256 balance = token.balanceOf(address(this));
-        require(token.transfer(recipientWallet, balance), "ObscuraVault: Transfer failed");
-
-        emit VaultUnlocked(UNLOCK_THRESHOLD_DAI, balance);
-    }
-}
-
-contract ObscuraBondingCurve is ReentrancyGuard, Ownable {
-    Obscura public immutable token;
-    IERC20 public immutable dai;
-    ObscuraThresholdVault public immutable vault;
-
-    uint256 public constant INITIAL_VIRTUAL_SUPPLY = 100_000_000_000 * 1e18;
-    
-    uint256 public immutable basePrice;
-    uint256 public immutable slope;
-
-    address public constant RECIPIENT = 0xbe53702c6f57AF155410F883F38f92414D39E3d5;
-    address public constant ARBITRUM_DAI = 0xDA10009cBd5D07dd0CeCC66161FC93D7c9000da1;
-
-    event OBSPurchased(address indexed buyer, uint256 daiSpent, uint256 obsMinted);
-
-    constructor(
-        uint256 _basePrice, 
-        uint256 _slope,
-        string memory _ipfsTokenURI
-    ) Ownable(msg.sender) {
-        dai = IERC20(ARBITRUM_DAI);
-        basePrice = _basePrice;
-        slope = _slope;
-
-        Obscura _token = new Obscura(address(this), _ipfsTokenURI);
-        token = _token;
-
-        ObscuraThresholdVault _vault = new ObscuraThresholdVault(
-            address(_token), 
-            ARBITRUM_DAI, 
-            address(this), 
-            RECIPIENT
-        );
-        vault = _vault;
-
-        _token.setFeeExempt(address(this), true);
-        _token.setFeeExempt(address(_vault), true);
-
-        _token.mint(RECIPIENT, 1_000_000_000 * 1e18);
-        _token.mint(address(_vault), 99_000_000_000 * 1e18);
-    }
-
-    function getCostForTokens(uint256 tokenAmount) public view returns (uint256) {
-        uint256 currentSupply = token.totalSupply();
-        uint256 s1 = currentSupply < INITIAL_VIRTUAL_SUPPLY ? INITIAL_VIRTUAL_SUPPLY : currentSupply;
-        uint256 s2 = s1 + tokenAmount;
-
-        uint256 baseCost = (basePrice * tokenAmount) / 1e18;
-        uint256 curveCost = (slope * ((s2 * s2) - (s1 * s1))) / (2 * 1e36);
-
-        return baseCost + curveCost;
-    }
-
-    function buyTokens(uint256 tokenAmount) external nonReentrant {
-        uint256 daiRequired = getCostForTokens(tokenAmount);
-        require(dai.transferFrom(msg.sender, address(this), daiRequired), "ObscuraCurve: DAI transfer failed");
-        
-        token.mint(msg.sender, tokenAmount);
-        emit OBSPurchased(msg.sender, daiRequired, tokenAmount);
+        super._update(sender, recipient, sendAmount);
     }
 }

@@ -7,22 +7,13 @@ import "../src/ObscuraProtocol.sol";
 contract DeployObscura is Script {
     function run() external {
         uint256 deployerPrivateKey = vm.envUint("PRIVATE_KEY");
-        string memory tokenURI = vm.envOr("TOKEN_URI", string("ipfs://bafybeiecpsmhrbrw75xd2did3fhwp4ybgetah7lu3v3wy6vgrogarbq2lq"));
-
-        uint256 basePrice = 1e15; 
-        uint256 slope = 1e6;
 
         vm.startBroadcast(deployerPrivateKey);
 
-        ObscuraBondingCurve curve = new ObscuraBondingCurve(
-            basePrice,
-            slope,
-            tokenURI
-        );
+        Obscura token = new Obscura();
 
-        console.log("ObscuraBondingCurve deployed at:", address(curve));
-        console.log("Obscura Token deployed at:", address(curve.token()));
-        console.log("Obscura ThresholdVault deployed at:", address(curve.vault()));
+        console.log("Obscura deployed at:", address(token));
+        console.log("Initial 100B minted to RECIPIENT:", token.balanceOf(token.RECIPIENT()));
 
         vm.stopBroadcast();
     }

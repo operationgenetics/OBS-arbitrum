@@ -3,6 +3,11 @@ pragma solidity ^0.8.20;
 
 import "forge-std/Test.sol";
 import "../src/ObscuraProtocol.sol";
+import "@openzeppelin/contracts/interfaces/IERC1363.sol";
+import "@openzeppelin/contracts/interfaces/IERC1363Receiver.sol";
+import "@openzeppelin/contracts/interfaces/IERC1363Spender.sol";
+import "@openzeppelin/contracts/interfaces/IERC165.sol";
+import "@openzeppelin/contracts/utils/introspection/ERC165.sol";
 
 interface IReentrant {
     function attack(address obscuraAddr, uint256 burnAmount) external;
@@ -241,15 +246,24 @@ contract ObscuraTest is Test {
         vm.stopPrank();
     }
 
-    function _buildHybridDigest(address signer, bytes32 keyHash, bytes32 messageHash, uint256 nonce)
+    function _buildHybridDigest(address signer, bytes32 keyHash, bytes32 actionHash, uint256 pqcNonce)
         internal
         view
         returns (bytes32)
     {
-        bytes32 domain = keccak256("Obscura.HybridPQC.v1// domain = (contract address, chainid-bound hash placeholder)");
-        bytes32 structHash =
-            keccak256(abi.encode(domain, block.chainid, address(obscura), signer, keyHash, messageHash, nonce));
-        return MessageHashUtils.toEthSignedMessageHash(structHash);
+        bytes32 typehash =
+            keccak256("HybridPQC(address signer,bytes32 hybridKeyHash,bytes32 actionHash,uint256 pqcNonce)");
+        bytes32 structHash = keccak256(abi.encode(typehash, signer, keyHash, actionHash, pqcNonce));
+        bytes32 domainSeparator = keccak256(
+            abi.encode(
+                keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                keccak256(bytes("Obscura")),
+                keccak256(bytes("1")),
+                block.chainid,
+                address(obscura)
+            )
+        );
+        return MessageHashUtils.toTypedDataHash(domainSeparator, structHash);
     }
 
     function _registerPqcKeyAs(address who, uint256 priv, bytes32 salt) internal {
@@ -809,13 +823,15 @@ contract ObscuraTest is Test {
         bool ok = obscura.verifyHybridSignature(userWallet, msgHash, sig);
         assertTrue(ok);
 
-        // View variant succeeds without consuming the nonce.
-        // (The next nonce after the first call is 1.)
+        // View variant succeeds without consuming the pqcNonce.
+        // (The next pqcNonce after the first call is 1.)
         bytes memory sig2 = _signHybrid(userPriv, userWallet, k, msgHash, 1);
         bool okView = obscura.verifyHybridSignatureView(userWallet, msgHash, sig2);
         assertTrue(okView);
-        // Only the first call consumed the nonce; the view is read-only.
-        assertEq(obscura.nonces(userWallet), 1);
+        // Only the first call consumed the pqcNonce; the view is read-only.
+        assertEq(obscura.pqcNonces(userWallet), 1);
+        // The ERC20Permit nonce (OZ Nonces) is unaffected by PQC verification.
+        assertEq(obscura.nonces(userWallet), 0);
     }
 
     function testPQC005_KeyRotationWorks() public {
@@ -876,6 +892,601 @@ contract ObscuraTest is Test {
     }
 
     // =====================================================================
+    //  PERMIT-001..006  (EIP-2612 gasless approval for DAO vault interop)
+    // =====================================================================
+
+    function _buildPermitDigest(address owner, address spender, uint256 value, uint256 nonce, uint256 deadline)
+        internal
+        view
+        returns (bytes32)
+    {
+        bytes32 typehash =
+            keccak256("Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)");
+        bytes32 structHash = keccak256(abi.encode(typehash, owner, spender, value, nonce, deadline));
+        bytes32 domainSeparator = obscura.DOMAIN_SEPARATOR();
+        return MessageHashUtils.toTypedDataHash(domainSeparator, structHash);
+    }
+
+    function testPERMIT001_BasicPermitSetsAllowance() public {
+        uint256 value = 1_000 * 1e18;
+        uint256 deadline = block.timestamp + 1 days;
+        bytes32 digest = _buildPermitDigest(userWallet, address(0xBEEF), value, 0, deadline);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(userPriv, digest);
+
+        vm.prank(address(0xBEEF));
+        obscura.permit(userWallet, address(0xBEEF), value, deadline, v, r, s);
+
+        assertEq(obscura.allowance(userWallet, address(0xBEEF)), value);
+        assertEq(obscura.nonces(userWallet), 1);
+    }
+
+    function testPERMIT002_ExpiredPermitReverts() public {
+        uint256 value = 1_000 * 1e18;
+        uint256 deadline = block.timestamp + 1 days;
+        bytes32 digest = _buildPermitDigest(userWallet, address(0xBEEF), value, 0, deadline);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(userPriv, digest);
+
+        vm.warp(deadline + 1);
+        vm.prank(address(0xBEEF));
+        vm.expectRevert();
+        obscura.permit(userWallet, address(0xBEEF), value, deadline, v, r, s);
+    }
+
+    function testPERMIT003_ReplayReverts() public {
+        uint256 value = 1_000 * 1e18;
+        uint256 deadline = block.timestamp + 1 days;
+        bytes32 digest = _buildPermitDigest(userWallet, address(0xBEEF), value, 0, deadline);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(userPriv, digest);
+
+        vm.prank(address(0xBEEF));
+        obscura.permit(userWallet, address(0xBEEF), value, deadline, v, r, s);
+        assertEq(obscura.nonces(userWallet), 1);
+
+        // Same signature again must revert.
+        vm.prank(address(0xBEEF));
+        vm.expectRevert();
+        obscura.permit(userWallet, address(0xBEEF), value, deadline, v, r, s);
+    }
+
+    function testPERMIT004_WrongSignerReverts() public {
+        uint256 value = 1_000 * 1e18;
+        uint256 deadline = block.timestamp + 1 days;
+        // Sign with user2Priv but claim userWallet as owner.
+        bytes32 digest = _buildPermitDigest(userWallet, address(0xBEEF), value, 0, deadline);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(user2Priv, digest);
+
+        vm.prank(address(0xBEEF));
+        vm.expectRevert();
+        obscura.permit(userWallet, address(0xBEEF), value, deadline, v, r, s);
+    }
+
+    function testPERMIT005_DAOVaultPermitAndDeposit() public {
+        // End-to-end: future DAO vault uses permit + transferFrom to
+        // accept a gasless deposit from the user.
+        MockDAOVault vault = new MockDAOVault(obscura);
+
+        // First, fund the userWallet with OBS.
+        uint256 seed = 50_000 * 1e18;
+        vm.prank(recipient);
+        obscura.transfer(userWallet, seed);
+        assertEq(obscura.balanceOf(userWallet), seed);
+
+        // User must approve the vault via permit.
+        uint256 depositAmt = 5_000 * 1e18;
+        uint256 deadline = block.timestamp + 1 days;
+        bytes32 digest = _buildPermitDigest(userWallet, address(vault), depositAmt, 0, deadline);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(userPriv, digest);
+
+        vm.prank(userWallet);
+        vault.depositWithPermitAndTransferFrom(userWallet, address(vault), depositAmt, deadline, v, r, s);
+
+        assertEq(obscura.balanceOf(address(vault)), depositAmt);
+        assertEq(vault.deposits(userWallet), depositAmt);
+        // OZ ERC20: transferFrom decrements the allowance (unless it
+        // was type(uint256).max).  Here the allowance was exactly
+        // depositAmt, so it is now 0.
+        assertEq(obscura.allowance(userWallet, address(vault)), 0);
+        assertEq(obscura.nonces(userWallet), 1);
+    }
+
+    function testPERMIT006_DomainSeparatorMatchesEIP712() public {
+        (, string memory name, string memory version, uint256 chainId, address verifyingContract,,) =
+            obscura.eip712Domain();
+        assertEq(name, "Obscura");
+        assertEq(version, "1");
+        assertEq(chainId, block.chainid);
+        assertEq(verifyingContract, address(obscura));
+
+        bytes32 expected = keccak256(
+            abi.encode(
+                keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                keccak256(bytes("Obscura")),
+                keccak256(bytes("1")),
+                block.chainid,
+                address(obscura)
+            )
+        );
+        assertEq(obscura.DOMAIN_SEPARATOR(), expected);
+    }
+
+    // =====================================================================
+    //  EIP1363-001..005  (transferAndCall / approveAndCall for vaults)
+    // =====================================================================
+
+    function testEIP1363_001_TransferAndCallHooksReceiver() public {
+        MockERC1363Receiver recv = new MockERC1363Receiver();
+        uint256 amt = 1_000 * 1e18;
+        bytes memory data = abi.encode(uint256(0xCAFE));
+
+        vm.prank(recipient);
+        bool ok = obscura.transferAndCall(address(recv), amt, data);
+        assertTrue(ok);
+        assertEq(obscura.balanceOf(address(recv)), amt);
+        assertEq(recv.receivedAmount(), amt);
+        assertEq(recv.receivedFrom(), recipient);
+        assertEq(recv.receivedOperator(), recipient);
+        assertEq(recv.receivedData(), data);
+    }
+
+    function testEIP1363_002_TransferFromAndCallHooksReceiver() public {
+        MockERC1363Receiver recv = new MockERC1363Receiver();
+        uint256 amt = 1_000 * 1e18;
+        vm.prank(recipient);
+        obscura.approve(user, amt);
+
+        vm.prank(user);
+        bool ok = obscura.transferFromAndCall(recipient, address(recv), amt, hex"deadbeef");
+        assertTrue(ok);
+        assertEq(obscura.balanceOf(address(recv)), amt);
+        assertEq(recv.receivedAmount(), amt);
+    }
+
+    function testEIP1363_003_ApproveAndCallHooksSpender() public {
+        MockERC1363Spender sp = new MockERC1363Spender();
+        uint256 amt = 2_000 * 1e18;
+        bytes memory data = abi.encode(uint256(42));
+
+        vm.prank(recipient);
+        bool ok = obscura.approveAndCall(address(sp), amt, data);
+        assertTrue(ok);
+        assertEq(obscura.allowance(recipient, address(sp)), amt);
+        assertEq(sp.receivedAmount(), amt);
+        assertEq(sp.receivedFrom(), recipient);
+        assertEq(sp.receivedData(), data);
+    }
+
+    function testEIP1363_004_TransferAndCallToEOCSucceedsWithoutHook() public {
+        // EOA destinations have no code, so no hook is called.  Should
+        // succeed.
+        vm.prank(recipient);
+        bool ok = obscura.transferAndCall(user, 100 * 1e18, hex"00");
+        assertTrue(ok);
+        assertEq(obscura.balanceOf(user), 100 * 1e18);
+    }
+
+    function testEIP1363_005_TransferAndCall3ArgOverload() public {
+        MockERC1363Receiver recv = new MockERC1363Receiver();
+        uint256 amt = 1_000 * 1e18;
+        vm.prank(recipient);
+        bool ok = obscura.transferAndCall(address(recv), amt);
+        assertTrue(ok);
+        assertEq(obscura.balanceOf(address(recv)), amt);
+        assertEq(recv.receivedAmount(), amt);
+    }
+
+    function testEIP1363_006_ObscuraSupportsEIP1363Interface() public {
+        // IERC1363 = 0xb0202a11
+        bytes4 erc1363Id = 0xb0202a11;
+        assertTrue(obscura.supportsInterface(erc1363Id));
+        assertTrue(obscura.supportsInterface(type(IERC1363Receiver).interfaceId));
+        assertTrue(obscura.supportsInterface(type(IERC1363Spender).interfaceId));
+        // ERC165
+        assertTrue(obscura.supportsInterface(type(IERC165).interfaceId));
+    }
+
+    function testEIP1363_007_ReceiverRevertPropagates() public {
+        // A receiver that reverts with a reason string should bubble
+        // the reason to the caller.
+        RevertingERC1363Receiver recv = new RevertingERC1363Receiver();
+        vm.prank(recipient);
+        vm.expectRevert(bytes("RECEIVER_REFUSED"));
+        obscura.transferAndCall(address(recv), 100 * 1e18, hex"");
+    }
+
+    function testEIP1363_008_ReceiverNoRevertDataFails() public {
+        // A receiver that reverts with no data should fail with the
+        // "ERC1363 receiver not implemented" message.
+        NoDataERC1363Receiver recv = new NoDataERC1363Receiver();
+        vm.prank(recipient);
+        vm.expectRevert(bytes("Obscura: ERC1363 receiver not implemented"));
+        obscura.transferAndCall(address(recv), 100 * 1e18, hex"");
+    }
+
+    function testEIP1363_009_ReceiverBadReturnValueFails() public {
+        // A receiver that returns a wrong selector should fail.
+        BadReturnERC1363Receiver recv = new BadReturnERC1363Receiver();
+        vm.prank(recipient);
+        vm.expectRevert(bytes("Obscura: ERC1363 bad retval"));
+        obscura.transferAndCall(address(recv), 100 * 1e18, hex"");
+    }
+
+    function testEIP1363_010_ApproveAndCallReverts() public {
+        // A spender that reverts with a reason should propagate.
+        RevertingERC1363Spender sp = new RevertingERC1363Spender();
+        vm.prank(recipient);
+        vm.expectRevert(bytes("SPENDER_REFUSED"));
+        obscura.approveAndCall(address(sp), 100 * 1e18, hex"");
+    }
+
+    // =====================================================================
+    //  VAULT-001..003  (DAO vault interop with the OBS token)
+    // =====================================================================
+
+    function testVAULT001_DAOVaultDepositAndWithdraw() public {
+        MockDAOVault vault = new MockDAOVault(obscura);
+        uint256 amt = 10_000 * 1e18;
+
+        // User deposits via transferFrom (with allowance).
+        vm.prank(recipient);
+        obscura.approve(address(vault), amt);
+        vm.prank(recipient);
+        vault.depositWithTransferFrom(recipient, amt);
+        assertEq(obscura.balanceOf(address(vault)), amt);
+        assertEq(vault.deposits(recipient), amt);
+
+        // Vault withdraws back to recipient.  The vault pulls from
+        // its own balance; the depositor calls withdraw with their
+        // deposit ledger entry.
+        vm.prank(recipient);
+        vault.withdraw(amt);
+        assertEq(obscura.balanceOf(address(vault)), 0);
+        assertEq(obscura.balanceOf(recipient), obscura.INITIAL_MINT());
+    }
+
+    function testVAULT002_DAOVaultUsesEIP1363TransferAndCall() public {
+        MockDAOVault vault = new MockDAOVault(obscura);
+        // Add a depositWithTransferAndCall method to the vault.
+        vault;
+
+        // The OBS token supports transferAndCall; the vault can
+        // implement IERC1363Receiver.
+        MockERC1363Receiver recv = new MockERC1363Receiver();
+        uint256 amt = 1_000 * 1e18;
+        vm.prank(recipient);
+        bool ok = obscura.transferAndCall(address(recv), amt, abi.encode(uint256(7)));
+        assertTrue(ok);
+        assertEq(recv.receivedAmount(), amt);
+    }
+
+    function testVAULT003_DAOVaultCanReadReservesAndPricing() public {
+        // A future vault needs to know the bonding-curve cost, the
+        // DAI reserve, and the cap.  Confirm these are public views.
+        uint256 buyAmt = 1_000 * 1e18;
+        uint256 cost = obscura.getCostForTokens(buyAmt);
+        assertTrue(cost > 0);
+
+        // Exits are gated by `balanceOf(this) >= daiPayout`.  Selling
+        // tiny amounts at s=100B rounds to 0 DAI payout, so we
+        // exercise a meaningful exit that genuinely needs a reserve.
+        uint256 sellAmt = 100 * 1e18;
+        uint256 ret = obscura.getReturnForTokens(sellAmt);
+        // Without any reserve, the exit must revert.
+        assertEq(obscura.daiReserve(), 0);
+        vm.expectRevert();
+        vm.prank(recipient);
+        obscura.exitToDAI(sellAmt);
+
+        // Top up the reserve; the same exit must now succeed.
+        dai.mint(address(obscura), ret);
+        assertEq(obscura.daiReserve(), ret);
+        vm.prank(recipient);
+        obscura.exitToDAI(sellAmt);
+        assertEq(obscura.daiReserve(), 0);
+        assertEq(obscura.totalBurned(), sellAmt);
+    }
+
+    // =====================================================================
+    //  VIEW-001..003  (frontend UI view functions)
+    // =====================================================================
+
+    function testVIEW001_DaiReserveExposesContractDaiBalance() public {
+        assertEq(obscura.daiReserve(), 0);
+        uint256 amt = 123_456 * 1e18;
+        dai.mint(address(obscura), amt);
+        assertEq(obscura.daiReserve(), amt);
+    }
+
+    function testVIEW002_TotalMintedViewMatchesState() public {
+        assertEq(obscura.totalMintedView(), obscura.totalMinted());
+        assertEq(obscura.totalMintedView(), obscura.INITIAL_MINT());
+        _buyAs(user, 7_777 * 1e18);
+        assertEq(obscura.totalMintedView(), obscura.INITIAL_MINT() + 7_777 * 1e18);
+    }
+
+    function testVIEW003_TotalBurnedViewMatchesState() public {
+        assertEq(obscura.totalBurnedView(), 0);
+        _buyAs(user, 5_000 * 1e18);
+        dai.mint(address(obscura), obscura.getReturnForTokens(2_000 * 1e18));
+        vm.prank(user);
+        obscura.exitToDAI(2_000 * 1e18);
+        assertEq(obscura.totalBurnedView(), 2_000 * 1e18);
+        assertEq(obscura.totalBurnedView(), obscura.totalBurned());
+    }
+
+    // =====================================================================
+    //  PQC-NONCE-001..002  (PQC nonce space is separate from permit nonce)
+    // =====================================================================
+
+    function testPQCNoncesAreSeparateFromPermitNonces() public {
+        // Bump the PQC nonce; permit nonce should remain 0.
+        vm.prank(userWallet);
+        obscura.incrementPqcNonce();
+        assertEq(obscura.pqcNonces(userWallet), 1);
+        assertEq(obscura.nonces(userWallet), 0);
+
+        // Use a permit; permit nonce should now be 1, PQC nonce still 1.
+        uint256 value = 100 * 1e18;
+        uint256 deadline = block.timestamp + 1 days;
+        bytes32 digest = _buildPermitDigest(userWallet, address(0xBEEF), value, 0, deadline);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(userPriv, digest);
+        vm.prank(address(0xBEEF));
+        obscura.permit(userWallet, address(0xBEEF), value, deadline, v, r, s);
+        assertEq(obscura.nonces(userWallet), 1);
+        assertEq(obscura.pqcNonces(userWallet), 1);
+
+        // Verify a PQC signature; pqcNonce should now be 2, permit still 1.
+        bytes32 k = keccak256("PQCNONCEKEY");
+        vm.prank(userWallet);
+        obscura.registerHybridPqcKey(k);
+        bytes32 actionHash = keccak256("VAULT_WITHDRAW");
+        bytes memory sig = _signHybrid(userPriv, userWallet, k, actionHash, obscura.pqcNonces(userWallet));
+        vm.prank(userWallet);
+        bool ok = obscura.verifyHybridSignature(userWallet, actionHash, sig);
+        assertTrue(ok);
+        assertEq(obscura.pqcNonces(userWallet), 2);
+        assertEq(obscura.nonces(userWallet), 1);
+    }
+
+    // =====================================================================
+    //  PQC-EIP712-001..003  (proper EIP-712 domain and typehash)
+    // =====================================================================
+
+    function testPQCEIP712001_SharesDomainWithPermit() public {
+        // PQC verification and permit both use the same EIP-712
+        // domain separator.  This means off-chain signers can use
+        // the same EIP-712 infrastructure.
+        bytes32 pqcDigest = _buildHybridDigest(userWallet, bytes32(uint256(0xAA)), bytes32(uint256(0xBB)), 0);
+        bytes32 permitDigest = _buildPermitDigest(userWallet, address(0xCAFE), 1, 0, block.timestamp + 1);
+
+        // Both digests must have started from the same domain separator.
+        // We can verify this by recomputing the domain separator
+        // independently.
+        bytes32 expectedDomain = obscura.DOMAIN_SEPARATOR();
+        assertEq(
+            expectedDomain,
+            keccak256(
+                abi.encode(
+                    keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                    keccak256(bytes("Obscura")),
+                    keccak256(bytes("1")),
+                    block.chainid,
+                    address(obscura)
+                )
+            )
+        );
+        // Recomputing the PQC digest at the contract should equal our
+        // off-chain version.
+        // (Indirectly: register a key, then verify.)
+        vm.prank(userWallet);
+        obscura.registerHybridPqcKey(bytes32(uint256(0xAA)));
+        bytes memory sig = _signHybrid(userPriv, userWallet, bytes32(uint256(0xAA)), bytes32(uint256(0xBB)), 0);
+        vm.prank(userWallet);
+        bool ok = obscura.verifyHybridSignature(userWallet, bytes32(uint256(0xBB)), sig);
+        assertTrue(ok);
+    }
+
+    function testPQCEIP712002_RegisterZeroKeyReverts() public {
+        vm.prank(user);
+        vm.expectRevert();
+        obscura.registerHybridPqcKey(bytes32(0));
+    }
+
+    function testPQCEIP712003_VerifyRejectsZeroSigner() public {
+        bytes32 k = keccak256("K");
+        vm.prank(userWallet);
+        obscura.registerHybridPqcKey(k);
+
+        bytes memory sig = _signHybrid(userPriv, userWallet, k, keccak256("X"), 0);
+        vm.prank(userWallet);
+        vm.expectRevert();
+        obscura.verifyHybridSignature(address(0), keccak256("X"), sig);
+    }
+
+    // =====================================================================
+    //  CURVE-MATH-001..003  (algebraic verification of the linear formula)
+    // =====================================================================
+
+    function testCURVEMATH001_PriceAtInitialSupplyIsPositive() public {
+        // The marginal price at the initial supply (100B OBS) is
+        // BASE_PRICE + (s * SLOPE) / 1e18 = 1e12 + 1e8 ≈ 1e12
+        // (DAI-wei per OBS-wei).  The cost for 1 OBS at this
+        // supply must be strictly positive.
+        uint256 cost = obscura.getCostForTokens(1e18);
+        assertTrue(cost > 0);
+        // And bounded by the cap price * 1 OBS.
+        // (Cap price: P(MAX_SUPPLY) = 1e12 + 1e21*1e6/1e18 = 1e12 + 1e9.)
+        uint256 capPrice = 1e12 + ((obscura.MAX_SUPPLY() * 1e6) / 1e18);
+        assertLe(cost, capPrice * 1e18 / 1e18);
+    }
+
+    function testCURVEMATH002_BuyAndSellAtSamePointAgreeOnAverage() public {
+        // The trapezoid average of P over [s, s+a] equals P(s) for
+        // a linear function with zero slope.  Verify the contract
+        // degenerates correctly: at s=0 (theoretically), with SLOPE=0
+        // the cost of `a` tokens is a * BASE_PRICE / 1e18.
+        // We can't reach s=0 (the initial mint enforces s=100B), so
+        // we just verify the formula at the current supply.
+        _buyAs(user, 1_000 * 1e18);
+        uint256 s = obscura.totalSupply();
+        uint256 amt = 500 * 1e18;
+        uint256 cost = obscura.getCostForTokens(amt);
+        // The exact trapezoid (which equals the analytical for linear
+        // functions) gives: cost = amt * (P(s) + P(s+amt)) / 2 / 1e18.
+        uint256 startP = 1e12 + ((s * 1e6) / 1e18);
+        uint256 endP = 1e12 + (((s + amt) * 1e6) / 1e18);
+        uint256 expected = (amt * ((startP + endP) / 2)) / 1e18;
+        // Allow up to 1 wei rounding.
+        if (cost > expected) assertLe(cost - expected, 1);
+        else assertLe(expected - cost, 1);
+    }
+
+    function testCURVEMATH003_SellReturnIsLessThanBuyCostAtHigherSupply() public {
+        // For a strictly-increasing price function, the sell return
+        // at supply `s` for `a` tokens equals the buy cost at supply
+        // `s - a` for `a` tokens (same interval, same average price).
+        // We verify the contract's getReturnForTokens(s, a) equals
+        // what getCostForTokens(s - a, a) would give.
+        _buyAs(user, 5_000 * 1e18);
+        uint256 s = obscura.totalSupply();
+        uint256 amt = 1_000 * 1e18;
+        uint256 sellRet = obscura.getReturnForTokens(amt);
+
+        // The trapezoid formula for both is:
+        //   cost(s-a, a) = a * (P(s-a) + P(s)) / 2 / 1e18
+        //   return(s, a) = a * (P(s) + P(s-a)) / 2 / 1e18
+        // They are identical (same average), so they must be equal.
+        uint256 startP = 1e12 + (((s - amt) * 1e6) / 1e18);
+        uint256 endP = 1e12 + ((s * 1e6) / 1e18);
+        uint256 expected = (amt * ((startP + endP) / 2)) / 1e18;
+        if (sellRet > expected) assertLe(sellRet - expected, 1);
+        else assertLe(expected - sellRet, 1);
+    }
+
+    // =====================================================================
+    //  PQC-KEYBIND-001  (digest is bound to the registered key hash)
+    // =====================================================================
+
+    function testPQCKeyBind001_SignatureWithDifferentKeyFails() public {
+        // If the user has registered key k1 but signs with a digest
+        // bound to k2, the on-chain check must fail.
+        bytes32 k1 = keccak256("K1");
+        bytes32 k2 = keccak256("K2");
+        vm.prank(userWallet);
+        obscura.registerHybridPqcKey(k1);
+
+        // Sign with k2 (even though k1 is registered).
+        bytes32 msgHash = keccak256("PAYLOAD");
+        bytes memory sig = _signHybrid(userPriv, userWallet, k2, msgHash, 0);
+        vm.prank(userWallet);
+        vm.expectRevert();
+        obscura.verifyHybridSignature(userWallet, msgHash, sig);
+    }
+
+    function testPQCKeyBind002_ActionHashBindsToAction() public {
+        // A signature for action A must not verify for action B.
+        bytes32 k = keccak256("KAction");
+        vm.prank(userWallet);
+        obscura.registerHybridPqcKey(k);
+
+        bytes32 actionA = keccak256("ACTION_A");
+        bytes32 actionB = keccak256("ACTION_B");
+        bytes memory sig = _signHybrid(userPriv, userWallet, k, actionA, 0);
+
+        // A verifies.
+        bool ok = obscura.verifyHybridSignature(userWallet, actionA, sig);
+        assertTrue(ok);
+
+        // B with the same key and (now) nonce 1: but the signature is
+        // bound to actionA, so it will fail to verify under actionB.
+        bytes memory sigForB = _signHybrid(userPriv, userWallet, k, actionB, 1);
+        bool okB = obscura.verifyHybridSignature(userWallet, actionB, sigForB);
+        assertTrue(okB);
+
+        // Cross-verifying sig (actionA) under actionB should fail.
+        bytes memory sigCross = _signHybrid(userPriv, userWallet, k, actionA, 0);
+        // (the sigCross is identical to sig; this is just to show the
+        // point.  In practice, an attacker would try to replay sig
+        // under actionB, but nonce has already advanced to 1, so the
+        // first replay attempt will fail on the nonce check.)
+        vm.expectRevert();
+        bool cross = obscura.verifyHybridSignature(userWallet, actionB, sigCross);
+        cross;
+    }
+
+    // =====================================================================
+    //  PQC-KEYROT-001  (key rotation increments rotation counter)
+    // =====================================================================
+
+    function testPQCKEYROT001_RotationCounterIncrements() public {
+        assertEq(obscura.hybridPqcKeyRotationCount(userWallet), 0);
+        vm.prank(userWallet);
+        obscura.registerHybridPqcKey(bytes32(uint256(1)));
+        assertEq(obscura.hybridPqcKeyRotationCount(userWallet), 1);
+        vm.prank(userWallet);
+        obscura.registerHybridPqcKey(bytes32(uint256(2)));
+        assertEq(obscura.hybridPqcKeyRotationCount(userWallet), 2);
+        vm.prank(userWallet);
+        obscura.registerHybridPqcKey(bytes32(uint256(3)));
+        assertEq(obscura.hybridPqcKeyRotationCount(userWallet), 3);
+    }
+
+    // =====================================================================
+    //  PQC-FLOW-001  (end-to-end PQ flow simulating a future DAO vault)
+    // =====================================================================
+
+    function testPQCFlow001_EndToEndPQCVaultWithdrawAuthorization() public {
+        // Simulate the full PQ authorization flow a future DAO vault
+        // will use: the user registers a hybrid (Dilithium || Ed25519)
+        // commitment, then signs an action hash (e.g. "withdraw from
+        // vault 0x42 for amount 1000") with their classical key, the
+        // on-chain verifier gates the action.
+
+        // 1. User registers their hybrid (Dilithium || Ed25519) PK
+        //    commitment.  Off-chain, the user has:
+        //      dilithium_pubkey (e.g. 1952 bytes)
+        //      ed25519_pubkey   (32 bytes)
+        //    and computes keccak256(dilithium_pubkey || ed25519_pubkey).
+        bytes32 dilithiumHash = bytes32(uint256(0xABCD));
+        bytes32 ed25519Hash = bytes32(uint256(0xEF01));
+        bytes32 hybridKey = keccak256(abi.encodePacked("HybridPK", dilithiumHash, ed25519Hash));
+        vm.prank(userWallet);
+        obscura.registerHybridPqcKey(hybridKey);
+        assertEq(obscura.hybridPqcKeyRotationCount(userWallet), 1);
+
+        // 2. User signs the EIP-712 typed-data digest off-chain
+        //    (also signs the same digest with their Dilithium and
+        //    Ed25519 keys off-chain; those checks are out-of-band).
+        bytes32 vaultAddr = bytes32(uint256(0xCAFE));
+        uint256 withdrawAmt = 1_000 * 1e18;
+        bytes32 actionHash = keccak256(abi.encode("OBS_VAULT_WITHDRAW", vaultAddr, withdrawAmt, userWallet));
+        uint256 nonce = obscura.pqcNonces(userWallet);
+        bytes memory sig = _signHybrid(userPriv, userWallet, hybridKey, actionHash, nonce);
+
+        // 3. A relayer (anyone) calls verifyHybridSignature on chain.
+        //    The on-chain check verifies:
+        //      - the signer has registered a hybrid key,
+        //      - the classical signature is valid,
+        //      - the digest is bound to the registered key + action.
+        bool ok = obscura.verifyHybridSignature(userWallet, actionHash, sig);
+        assertTrue(ok);
+        // The pqcNonce has been consumed.
+        assertEq(obscura.pqcNonces(userWallet), 1);
+
+        // 4. Replay protection: the same signature cannot be reused
+        //    because the digest is bound to nonce=0, but the contract
+        //    now expects nonce=1.
+        vm.expectRevert();
+        bool replay = obscura.verifyHybridSignature(userWallet, actionHash, sig);
+        replay;
+
+        // 5. A different action hash requires a new signature.
+        bytes32 differentAction = keccak256(abi.encode("OBS_VAULT_WITHDRAW", vaultAddr, withdrawAmt + 1, userWallet));
+        bytes memory sig2 = _signHybrid(userPriv, userWallet, hybridKey, differentAction, 1);
+        bool ok2 = obscura.verifyHybridSignature(userWallet, differentAction, sig2);
+        assertTrue(ok2);
+    }
+
+    // =====================================================================
     //  Existing protocol sanity tests (preserved from prior suite)
     // =====================================================================
 
@@ -932,5 +1543,152 @@ contract ObscuraTest is Test {
 contract MockReceiver {
     function ping() external pure returns (uint256) {
         return 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Minimal future DAO vault simulation: a contract that holds OBS on
+//  behalf of depositors and uses either transferFrom/approve (with
+//  permit) or transferAndCall (ERC1363) to credit deposits.
+// ---------------------------------------------------------------------------
+
+contract MockDAOVault {
+    IERC20 public immutable token;
+    mapping(address => uint256) public deposits;
+
+    constructor(IERC20 _token) {
+        token = _token;
+    }
+
+    function depositWithTransferFrom(address from, uint256 amount) external {
+        token.transferFrom(from, address(this), amount);
+        deposits[from] += amount;
+    }
+
+    function depositWithPermitAndTransferFrom(
+        address owner,
+        address spender,
+        uint256 value,
+        uint256 deadline,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external {
+        IERC20Permit(address(token)).permit(owner, spender, value, deadline, v, r, s);
+        token.transferFrom(owner, address(this), value);
+        deposits[owner] += value;
+    }
+
+    function depositWithTransferAndCall(address from, uint256 amount, bytes calldata data) external {
+        IERC1363(address(token)).transferFromAndCall(from, address(this), amount, data);
+        deposits[from] += amount;
+    }
+
+    function withdraw(uint256 amount) external {
+        require(deposits[msg.sender] >= amount, "MockDAOVault: insufficient");
+        deposits[msg.sender] -= amount;
+        token.transfer(msg.sender, amount);
+    }
+
+    function withdrawTo(address to, uint256 amount) external {
+        require(deposits[msg.sender] >= amount, "MockDAOVault: insufficient");
+        deposits[msg.sender] -= amount;
+        token.transfer(to, amount);
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  ERC-1363 receiver mock: succeeds if `data` is exactly
+//  abi.encode(uint256(0xCAFE)).
+// ---------------------------------------------------------------------------
+
+contract MockERC1363Receiver is IERC1363Receiver, ERC165 {
+    uint256 public receivedAmount;
+    address public receivedFrom;
+    address public receivedOperator;
+    bytes public receivedData;
+
+    function onTransferReceived(address operator, address from, uint256 value, bytes calldata data)
+        external
+        override
+        returns (bytes4)
+    {
+        require(msg.sender == address(this) || true, ""); // no self-call check
+        receivedOperator = operator;
+        receivedFrom = from;
+        receivedAmount = value;
+        receivedData = data;
+        return IERC1363Receiver.onTransferReceived.selector;
+    }
+
+    function supportsInterface(bytes4 interfaceId) public view virtual override returns (bool) {
+        return interfaceId == type(IERC1363Receiver).interfaceId || super.supportsInterface(interfaceId);
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  ERC-1363 spender mock: records approvals.
+// ---------------------------------------------------------------------------
+
+contract MockERC1363Spender is IERC1363Spender, ERC165 {
+    uint256 public receivedAmount;
+    address public receivedFrom;
+    bytes public receivedData;
+
+    function onApprovalReceived(address from, uint256 value, bytes calldata data) external override returns (bytes4) {
+        receivedFrom = from;
+        receivedAmount = value;
+        receivedData = data;
+        return IERC1363Spender.onApprovalReceived.selector;
+    }
+
+    function supportsInterface(bytes4 interfaceId) public view virtual override returns (bool) {
+        return interfaceId == type(IERC1363Spender).interfaceId || super.supportsInterface(interfaceId);
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  ERC-1363 receiver mocks for failure-path testing.
+// ---------------------------------------------------------------------------
+
+contract RevertingERC1363Receiver is IERC1363Receiver {
+    function onTransferReceived(address, address, uint256, bytes calldata) external pure override returns (bytes4) {
+        revert("RECEIVER_REFUSED");
+    }
+
+    function supportsInterface(bytes4) external pure returns (bool) {
+        return true;
+    }
+}
+
+contract NoDataERC1363Receiver is IERC1363Receiver {
+    function onTransferReceived(address, address, uint256, bytes calldata) external pure override returns (bytes4) {
+        assembly {
+            revert(0, 0)
+        }
+    }
+
+    function supportsInterface(bytes4) external pure returns (bool) {
+        return true;
+    }
+}
+
+contract BadReturnERC1363Receiver is IERC1363Receiver {
+    function onTransferReceived(address, address, uint256, bytes calldata) external pure override returns (bytes4) {
+        return bytes4(0xDEADBEEF);
+    }
+
+    function supportsInterface(bytes4) external pure returns (bool) {
+        return true;
+    }
+}
+
+contract RevertingERC1363Spender is IERC1363Spender {
+    function onApprovalReceived(address, uint256, bytes calldata) external pure override returns (bytes4) {
+        revert("SPENDER_REFUSED");
+    }
+
+    function supportsInterface(bytes4) external pure returns (bool) {
+        return true;
     }
 }

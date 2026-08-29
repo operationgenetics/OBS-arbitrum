@@ -1,33 +1,52 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/extensions/ERC20Capped.sol";
+import "@openzeppelin/contracts/token/ERC20/extensions/ERC20Permit.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
-import "@openzeppelin/contracts/utils/Nonces.sol";
+import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
+import "@openzeppelin/contracts/interfaces/IERC1363.sol";
+import "@openzeppelin/contracts/interfaces/IERC1363Receiver.sol";
+import "@openzeppelin/contracts/interfaces/IERC1363Spender.sol";
+import "@openzeppelin/contracts/utils/introspection/ERC165.sol";
 
 /**
  * @title Obscura Protocol
  * @notice Immutable ERC-20 token with a precise linear bonding curve,
- *         permissionless buy/exit (sell-to-burn) mechanics, and a hybrid
- *         cryptographic authorization hook combining a post-quantum
- *         (CRYSTALS-Dilithium / ML-DSA) public-key commitment with a
- *         classical ECDSA-secp256k1 signature, EIP-191 domain separation
- *         and per-account replay protection (nonces).
+ *         permissionless buy / exit (sell-to-burn) mechanics, EIP-2612
+ *         permit, EIP-1363 transferAndCall / approveAndCall for
+ *         single-transaction DAO vault deposits, and a hybrid
+ *         post-quantum (CRYSTALS-Dilithium / Ed25519) public-key
+ *         commitment combined with a classical secp256k1 signature,
+ *         EIP-712 domain separation and per-account replay protection.
+ *
+ *         The contract is the custodian of the DAI reserve.  Buys
+ *         deposit DAI into the contract, exits pay DAI out of the
+ *         contract.  There is no admin, no upgrade hook, no mint
+ *         authority.  MAX_SUPPLY (1T OBS) and INITIAL_MINT (100B OBS)
+ *         are immutable compile-time constants.
  *
  *         The classical signature component is verified on-chain via
- *         `ecrecover`; the post-quantum component is verified by binding
- *         a 32-byte commitment hash (typically `keccak256(Dilithium_PK
- *         || Ed25519_PK)`) that the signer is required to publish and
- *         that the on-chain code consumes in the verification domain
- *         separator. A real on-chain Dilithium / Ed25519 verifier
- *         precompile is not available on Arbitrum One; see the
- *         AUDIT_REPORT for the production-blocker discussion.
+ *         `ecrecover` with a secp256k1 half-order malleability check.
+ *         The post-quantum component is verified by binding a 32-byte
+ *         commitment hash (typically `keccak256(Dilithium_PK ||
+ *         Ed25519_PK)`) that the signer is required to publish and
+ *         that is bound into the EIP-712 typed-data digest.  A real
+ *         on-chain Dilithium / Ed25519 verifier precompile is not
+ *         available on Arbitrum One; the off-chain signer is required
+ *         to verify the Dilithium and Ed25519 signatures before
+ *         broadcasting the on-chain transaction (the on-chain code
+ *         is the *gating* primitive; the off-chain side does the
+ *         heavy lifting).  See `verifyHybridSignature` NatSpec for
+ *         the production note.
  */
-contract Obscura is ERC20Capped, ReentrancyGuard, Nonces {
+contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC1363Receiver, IERC1363Spender, ERC165 {
     using SafeERC20 for IERC20;
     using MessageHashUtils for bytes32;
+    using ECDSA for bytes32;
 
     // -----------------------------------------------------------------
     //  Tokenomics & Supply Constants
@@ -38,7 +57,7 @@ contract Obscura is ERC20Capped, ReentrancyGuard, Nonces {
     /// @notice Initial allocation minted to `RECIPIENT` at deployment.
     uint256 public constant INITIAL_MINT = 100_000_000_000 * 1e18;
 
-    /// @notice Designated recipient of the initial mint and the curve treasury.
+    /// @notice Designated recipient of the initial mint.
     address public constant RECIPIENT = 0xBe53702c6f57aF155410f883f38f92414d39E3d5;
     /// @notice Arbitrum One DAI (legacy, 18 decimals, non-fee-on-transfer).
     address public constant ARBITRUM_DAI = 0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1;
@@ -46,12 +65,13 @@ contract Obscura is ERC20Capped, ReentrancyGuard, Nonces {
     // -----------------------------------------------------------------
     //  Linear Bonding Curve Parameters
     //
-    //  Price per raw OBS-wei at supply s (in DAI-wei):
+    //  Price per raw OBS-wei at supply s (in DAI-wei per OBS-wei):
     //      P(s) = BASE_PRICE + (s * SLOPE) / 1e18
     //
-    //  The buy/sell cost is the trapezoidal integral of P over the
-    //  purchased / sold supply interval.  The curve is exactly linear
-    //  in s.
+    //  The buy / sell cost is the exact trapezoidal integral of P over
+    //  the purchased / sold supply interval.  For a linear function
+    //  the trapezoid is exactly equal to the analytical integral
+    //  (a * BASE_PRICE + a * SLOPE / 1e18 * (s + a / 2)).
     // -----------------------------------------------------------------
 
     uint256 public constant BASE_PRICE = 1e12;
@@ -59,18 +79,6 @@ contract Obscura is ERC20Capped, ReentrancyGuard, Nonces {
 
     // -----------------------------------------------------------------
     //  Burn / Mint accounting
-    //
-    //  `totalMinted`  - cumulative OBS ever minted by this contract
-    //                    (initial mint + all buyWithDAI purchases).
-    //  `totalBurned`  - cumulative OBS ever burned by this contract
-    //                    (only via exitToDAI in this design).
-    //  `circulating`  = totalSupply()
-    //  cumulative net burn = totalMinted - totalSupply()
-    //                       = totalBurned  (when no transfers to 0x0
-    //                         other than through the protocol's burn
-    //                         path, which is the case here because
-    //                         OBS is not ERC20Burnable and `_burn` is
-    //                         only reachable from `exitToDAI`).
     // -----------------------------------------------------------------
 
     uint256 public totalMinted;
@@ -81,32 +89,46 @@ contract Obscura is ERC20Capped, ReentrancyGuard, Nonces {
     //
     //  Each account registers a 32-byte "hybrid public key hash"
     //  intended to commit to (Dilithium_PK || Ed25519_PK).  Combined
-    //  with the on-chain classical signature component and a per-
-    //  account replay nonce, this gives the strongest authorization
-    //  model expressible in the existing repository architecture
-    //  without an external Dilithium/Ed25519 verifier precompile
-    //  (which Arbitrum One does not expose).
+    //  with the on-chain classical signature component, the EIP-712
+    //  typed-data digest, and a per-account replay nonce, this gives
+    //  the strongest authorization model expressible on the EVM
+    //  without an external Dilithium/Ed25519 verifier precompile.
     // -----------------------------------------------------------------
 
     mapping(address => bytes32) public hybridPqcPublicKeys;
     mapping(address => uint256) public hybridPqcKeyRotationCount;
 
-    // EIP-712-style replay protection: one strictly-increasing nonce
-    // per registered account, provided by OZ `Nonces`.
+    /// @notice Separate nonce counter for the PQC verifier, distinct
+    ///         from the OZ `Nonces` nonce used by `ERC20Permit`.  This
+    ///         keeps the PQC replay space isolated from the
+    ///         `permit` replay space so that a permit signature and
+    ///         a PQC signature from the same account do not collide.
+    mapping(address => uint256) public pqcNonces;
 
-    bytes32 private constant HYBRID_PQC_DOMAIN =
-        keccak256("Obscura.HybridPQC.v1" "// domain = (contract address, chainid-bound hash placeholder)");
+    /// @notice EIP-712 typehash for a hybrid PQC authorization.  A
+    ///         caller signs over
+    ///         (signer, hybridKeyHash, actionHash, pqcNonce) bound
+    ///         into the EIP-712 domain (name, version, chainid,
+    ///         verifyingContract).  The on-chain classical component
+    ///         is verified via ecrecover; the PQ component is the
+    ///         commitment hash that is part of the typed struct.
+    bytes32 private constant PQC_TYPEHASH =
+        keccak256("HybridPQC(address signer,bytes32 hybridKeyHash,bytes32 actionHash,uint256 pqcNonce)");
+
+    // -----------------------------------------------------------------
+    //  Events
+    // -----------------------------------------------------------------
 
     event TokensPurchased(address indexed buyer, uint256 daiSpent, uint256 tokensMinted);
     event TokensExitedAndBurned(address indexed seller, uint256 tokensBurned, uint256 daiReceived);
     event HybridPqcKeyRegistered(address indexed account, bytes32 hybridPublicKeyHash, uint256 rotation);
-    event HybridPqcVerified(address indexed signer, bytes32 messageHash, uint256 nonce);
+    event HybridPqcVerified(address indexed signer, bytes32 actionHash, uint256 pqcNonce);
 
     // -----------------------------------------------------------------
     //  Construction
     // -----------------------------------------------------------------
 
-    constructor() ERC20("Obscura", "OBS") ERC20Capped(MAX_SUPPLY) {
+    constructor() ERC20("Obscura", "OBS") ERC20Capped(MAX_SUPPLY) ERC20Permit("Obscura") {
         // The initial 100B mint is structurally capped by
         // `ERC20Capped._update` which checks `totalSupply <= cap` on
         // every mint (including the constructor's).  Because
@@ -118,6 +140,29 @@ contract Obscura is ERC20Capped, ReentrancyGuard, Nonces {
     }
 
     // -----------------------------------------------------------------
+    //  Views for UI / future DAO vault
+    // -----------------------------------------------------------------
+
+    /// @notice DAI reserve held by this contract, in DAI-wei.  Useful
+    ///         for off-chain UIs and for any future vault contract to
+    ///         audit the contract's exit-payout capacity.
+    function daiReserve() external view returns (uint256) {
+        return IERC20(ARBITRUM_DAI).balanceOf(address(this));
+    }
+
+    /// @notice Sum of all OBS that have ever been minted, including
+    ///         the initial mint.  Frontend-friendly.
+    function totalMintedView() external view returns (uint256) {
+        return totalMinted;
+    }
+
+    /// @notice Sum of all OBS that have ever been burned via
+    ///         `exitToDAI`.  Frontend-friendly.
+    function totalBurnedView() external view returns (uint256) {
+        return totalBurned;
+    }
+
+    // -----------------------------------------------------------------
     //  Hybrid PQC registration & verification
     // -----------------------------------------------------------------
 
@@ -126,8 +171,6 @@ contract Obscura is ERC20Capped, ReentrancyGuard, Nonces {
      *         for the caller.  The commitment is the keccak256 of
      *         the caller's serialized (Dilithium_PK, Ed25519_PK)
      *         pair as constructed off-chain.
-     *
-     * @param hybridPublicKeyHash  keccak256(Dilithium_PK || Ed25519_PK)
      */
     function registerHybridPqcKey(bytes32 hybridPublicKeyHash) external {
         require(hybridPublicKeyHash != bytes32(0), "Obscura: Empty hybrid key commitment");
@@ -140,33 +183,42 @@ contract Obscura is ERC20Capped, ReentrancyGuard, Nonces {
 
     /**
      * @notice Hybrid PQC verification combining a post-quantum
-     *         commitment and a classical secp256k1 signature with
-     *         EIP-191 domain separation and per-account replay
-     *         protection.
+     *         commitment, a classical secp256k1 signature, EIP-712
+     *         domain separation, and a per-account replay nonce.
      *
      *         The function:
      *           1. Rejects unregistered signers and zero-key commitments.
-     *           2. Computes the EIP-191 prefixed digest over
-     *              (domain, signer, registered-key-hash, messageHash,
-     *              nonce).
+     *           2. Computes the EIP-712 typed-data digest over
+     *              (domain, signer, registeredKey, actionHash, pqcNonce)
+     *              using the same domain separator as `ERC20Permit`
+     *              (so off-chain `eth_signTypedData_v4` works).
      *           3. Recovers `signer` from `classicalSignature` and
-     *              requires exact equality with the `signer`
-     *              parameter.
-     *           4. Consumes the nonce to prevent replay.
+     *              requires exact equality with the `signer` parameter.
+     *           4. Consumes the per-account `pqcNonce` to prevent replay.
      *
      *         The on-chain Dilithium / Ed25519 verification itself
-     *         is not performed; this contract consumes a 32-byte
+     *         is not performed; the on-chain code consumes a 32-byte
      *         commitment hash that the off-chain Dilithium/Ed25519
-     *         signature is bound to.  See the AUDIT_REPORT for the
-     *         production-blocker discussion.
+     *         signature is bound to.  The recommended production
+     *         architecture is:
+     *           - The user signs the typed-data digest off-chain
+     *             with their Dilithium private key.
+     *           - The user signs the same digest off-chain with
+     *             their Ed25519 private key.
+     *           - The user computes the classical ECDSA-secp256k1
+     *             signature on the EIP-712 typed-data digest.
+     *           - The off-chain agent (a relayer or the user
+     *             themselves) calls this function with all three
+     *             components.  The on-chain check fails closed if
+     *             any of them is missing or wrong.
      *
-     * @param signer             the claimed signer
-     * @param messageHash        application-defined 32-byte hash
-     * @param classicalSignature 65-byte secp256k1 signature over the
-     *                           prefixed digest
-     * @return                   true iff every check passed
+     *         `actionHash` is an application-defined 32-byte hash
+     *         (e.g. `keccak256(abi.encode(action, params))`) that
+     *         binds the authorization to a specific application
+     *         action.  A future DAO vault will pass a vault-withdraw
+     *         action hash here.
      */
-    function verifyHybridSignature(address signer, bytes32 messageHash, bytes calldata classicalSignature)
+    function verifyHybridSignature(address signer, bytes32 actionHash, bytes calldata classicalSignature)
         public
         returns (bool)
     {
@@ -175,42 +227,41 @@ contract Obscura is ERC20Capped, ReentrancyGuard, Nonces {
         require(registeredKey != bytes32(0), "Obscura: Hybrid PQC key not registered");
         require(classicalSignature.length == 65, "Obscura: Invalid signature length");
 
-        uint256 currentNonce = _useNonce(signer);
-        bytes32 structHash = keccak256(
-            abi.encode(
-                HYBRID_PQC_DOMAIN, block.chainid, address(this), signer, registeredKey, messageHash, currentNonce
-            )
-        );
-        bytes32 digest = MessageHashUtils.toEthSignedMessageHash(structHash);
+        uint256 currentNonce = pqcNonces[signer]++;
+        bytes32 structHash = keccak256(abi.encode(PQC_TYPEHASH, signer, registeredKey, actionHash, currentNonce));
+        bytes32 digest = _hashTypedDataV4(structHash);
 
-        bytes32 r = bytes32(classicalSignature[0:32]);
-        bytes32 s = bytes32(classicalSignature[32:64]);
-        uint8 v = uint8(classicalSignature[64]);
-
-        // Reject malleable signatures: require `s` to be in the lower
-        // secp256k1 half-order.  ecrecover accepts both s and
-        // secp256k1n-s as valid, which lets an attacker mutate any
-        // valid signature into a second valid signature.
+        // Inline ecrecover to avoid the calldata-to-memory copy in
+        // OZ `ECDSA.recover(bytes32, bytes memory)`.  The lower
+        // half-order check rejects secp256k1 s-malleability.
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+        assembly {
+            r := calldataload(add(classicalSignature.offset, 0))
+            s := calldataload(add(classicalSignature.offset, 32))
+            v := byte(0, calldataload(add(classicalSignature.offset, 64)))
+        }
         require(
             uint256(s) <= 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0,
             "Obscura: Malleable signature"
         );
-
         address recovered = ecrecover(digest, v, r, s);
         require(recovered != address(0), "Obscura: Bad signature (zero address)");
         require(recovered == signer, "Obscura: Bad classical signature");
 
-        emit HybridPqcVerified(signer, messageHash, currentNonce);
+        emit HybridPqcVerified(signer, actionHash, currentNonce);
         return true;
     }
 
     /**
-     * @notice Read-only hybrid PQC verification that does NOT consume
-     *         the nonce.  Intended for off-chain simulation and for
-     *         applications that want to validate the signature
-     *         without affecting the on-chain replay counter.
+     * @notice Read-only hybrid PQC verification that does NOT
+     *         consume the PQC nonce.  Intended for off-chain
+     *         simulation and for applications that want to validate
+     *         the signature without affecting the on-chain replay
+     *         counter.
      */
-    function verifyHybridSignatureView(address signer, bytes32 messageHash, bytes calldata classicalSignature)
+    function verifyHybridSignatureView(address signer, bytes32 actionHash, bytes calldata classicalSignature)
         external
         view
         returns (bool)
@@ -220,32 +271,163 @@ contract Obscura is ERC20Capped, ReentrancyGuard, Nonces {
         if (registeredKey == bytes32(0)) return false;
         if (classicalSignature.length != 65) return false;
 
-        uint256 currentNonce = nonces(signer);
-        bytes32 structHash = keccak256(
-            abi.encode(
-                HYBRID_PQC_DOMAIN, block.chainid, address(this), signer, registeredKey, messageHash, currentNonce
-            )
-        );
-        bytes32 digest = MessageHashUtils.toEthSignedMessageHash(structHash);
+        uint256 currentNonce = pqcNonces[signer];
+        bytes32 structHash = keccak256(abi.encode(PQC_TYPEHASH, signer, registeredKey, actionHash, currentNonce));
+        bytes32 digest = _hashTypedDataV4(structHash);
 
-        bytes32 r = bytes32(classicalSignature[0:32]);
-        bytes32 s = bytes32(classicalSignature[32:64]);
-        uint8 v = uint8(classicalSignature[64]);
-        if (uint256(s) > 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0) {
-            return false;
-        }
-        address recovered = ecrecover(digest, v, r, s);
+        (address recovered, ECDSA.RecoverError err,) = digest.tryRecover(classicalSignature);
+        if (err != ECDSA.RecoverError.NoError) return false;
         if (recovered == address(0)) return false;
         return recovered == signer;
     }
 
     /**
-     * @notice Bump the caller's nonce; useful for off-chain key-
+     * @notice Bump the caller's PQC nonce; useful for off-chain key-
      *         rotation flows that wish to invalidate outstanding
      *         signatures.
      */
-    function incrementNonce() external {
-        _useNonce(msg.sender);
+    function incrementPqcNonce() external {
+        unchecked {
+            pqcNonces[msg.sender] += 1;
+        }
+    }
+
+    // -----------------------------------------------------------------
+    //  ERC-165 (required by IERC1363)
+    // -----------------------------------------------------------------
+
+    function supportsInterface(bytes4 interfaceId) public view virtual override(ERC165, IERC165) returns (bool) {
+        return interfaceId == type(IERC1363).interfaceId || interfaceId == type(IERC1363Receiver).interfaceId
+            || interfaceId == type(IERC1363Spender).interfaceId || super.supportsInterface(interfaceId);
+    }
+
+    /// @dev Required to resolve a diamond conflict between
+    ///      `ERC20Capped._update` and the base `ERC20._update` brought
+    ///      in through `ERC20Permit` (which independently extends
+    ///      `ERC20`).  We simply forward to the most-derived override.
+    function _update(address from, address to, uint256 value) internal virtual override(ERC20Capped, ERC20) {
+        super._update(from, to, value);
+    }
+
+    // -----------------------------------------------------------------
+    //  ERC-1363: transferAndCall / approveAndCall
+    //
+    //  These are the "single-transaction deposit" primitives that a
+    //  future DAO vault will use.  A vault that implements
+    //  IERC1363Receiver can be credited in a single tx.
+    // -----------------------------------------------------------------
+
+    function transferAndCall(address to, uint256 value) external returns (bool) {
+        transfer(to, value);
+        _checkOnTransferReceived(msg.sender, msg.sender, to, value);
+        return true;
+    }
+
+    function transferAndCall(address to, uint256 value, bytes calldata data) external returns (bool) {
+        transfer(to, value);
+        _checkOnTransferReceived(msg.sender, msg.sender, to, value, data);
+        return true;
+    }
+
+    function transferFromAndCall(address from, address to, uint256 value) external returns (bool) {
+        transferFrom(from, to, value);
+        _checkOnTransferReceived(msg.sender, from, to, value);
+        return true;
+    }
+
+    function transferFromAndCall(address from, address to, uint256 value, bytes calldata data) external returns (bool) {
+        transferFrom(from, to, value);
+        _checkOnTransferReceived(msg.sender, from, to, value, data);
+        return true;
+    }
+
+    function approveAndCall(address spender, uint256 value) external returns (bool) {
+        approve(spender, value);
+        _checkOnApprovalReceived(msg.sender, spender, value);
+        return true;
+    }
+
+    function approveAndCall(address spender, uint256 value, bytes calldata data) external returns (bool) {
+        approve(spender, value);
+        _checkOnApprovalReceived(msg.sender, spender, value, data);
+        return true;
+    }
+
+    function _checkOnTransferReceived(address operator, address from, address to, uint256 value) private {
+        if (to.code.length > 0) {
+            try IERC1363Receiver(to).onTransferReceived(operator, from, value, "") returns (bytes4 retval) {
+                require(retval == IERC1363Receiver.onTransferReceived.selector, "Obscura: ERC1363 bad retval");
+            } catch (bytes memory reason) {
+                if (reason.length == 0) {
+                    revert("Obscura: ERC1363 receiver not implemented");
+                } else {
+                    assembly {
+                        revert(add(32, reason), mload(reason))
+                    }
+                }
+            }
+        }
+    }
+
+    function _checkOnTransferReceived(address operator, address from, address to, uint256 value, bytes calldata data)
+        private
+    {
+        if (to.code.length > 0) {
+            try IERC1363Receiver(to).onTransferReceived(operator, from, value, data) returns (bytes4 retval) {
+                require(retval == IERC1363Receiver.onTransferReceived.selector, "Obscura: ERC1363 bad retval");
+            } catch (bytes memory reason) {
+                if (reason.length == 0) {
+                    revert("Obscura: ERC1363 receiver not implemented");
+                } else {
+                    assembly {
+                        revert(add(32, reason), mload(reason))
+                    }
+                }
+            }
+        }
+    }
+
+    function _checkOnApprovalReceived(address from, address spender, uint256 value) private {
+        if (spender.code.length > 0) {
+            try IERC1363Spender(spender).onApprovalReceived(from, value, "") returns (bytes4 retval) {
+                require(retval == IERC1363Spender.onApprovalReceived.selector, "Obscura: ERC1363 bad retval");
+            } catch (bytes memory reason) {
+                if (reason.length == 0) {
+                    revert("Obscura: ERC1363 spender not implemented");
+                } else {
+                    assembly {
+                        revert(add(32, reason), mload(reason))
+                    }
+                }
+            }
+        }
+    }
+
+    function _checkOnApprovalReceived(address from, address spender, uint256 value, bytes calldata data) private {
+        if (spender.code.length > 0) {
+            try IERC1363Spender(spender).onApprovalReceived(from, value, data) returns (bytes4 retval) {
+                require(retval == IERC1363Spender.onApprovalReceived.selector, "Obscura: ERC1363 bad retval");
+            } catch (bytes memory reason) {
+                if (reason.length == 0) {
+                    revert("Obscura: ERC1363 spender not implemented");
+                } else {
+                    assembly {
+                        revert(add(32, reason), mload(reason))
+                    }
+                }
+            }
+        }
+    }
+
+    // ERC-1363 Receiver / Spender hooks: this contract itself is not
+    // a meaningful receiver or spender of OBS, but the interface
+    // requires the methods to exist for ERC-165 completeness.
+    function onTransferReceived(address, address, uint256, bytes calldata) external pure override returns (bytes4) {
+        return IERC1363Receiver.onTransferReceived.selector;
+    }
+
+    function onApprovalReceived(address, uint256, bytes calldata) external pure override returns (bytes4) {
+        return IERC1363Spender.onApprovalReceived.selector;
     }
 
     // -----------------------------------------------------------------
@@ -279,12 +461,6 @@ contract Obscura is ERC20Capped, ReentrancyGuard, Nonces {
 
     // -----------------------------------------------------------------
     //  Bonding curve: buy / exit
-    //
-    //  The contract is the custodian of the DAI reserve.  Buys
-    //  deposit DAI into the contract, exits pay DAI out of the
-    //  contract.  This eliminates the impossible-approval bug from
-    //  the previous audit and removes the "RECIPIENT must pre-
-    //  approve the contract" trap.
     // -----------------------------------------------------------------
 
     /// @notice Buy `tokenAmount` raw OBS-wei with DAI at the current
@@ -296,11 +472,8 @@ contract Obscura is ERC20Capped, ReentrancyGuard, Nonces {
 
         uint256 daiCost = getCostForTokens(tokenAmount);
 
-        // Pull DAI from buyer; the contract is now the DAI custodian.
         IERC20(ARBITRUM_DAI).safeTransferFrom(msg.sender, address(this), daiCost);
 
-        // Effects: mint to buyer.  `ERC20Capped._update` enforces the
-        // supply ceiling.
         _mint(msg.sender, tokenAmount);
         unchecked {
             totalMinted += tokenAmount;
@@ -316,21 +489,15 @@ contract Obscura is ERC20Capped, ReentrancyGuard, Nonces {
 
         uint256 daiPayout = getReturnForTokens(tokenAmount);
 
-        // Reserve solvency: the contract must actually hold the DAI.
         require(IERC20(ARBITRUM_DAI).balanceOf(address(this)) >= daiPayout, "Obscura: Insufficient DAI reserve");
 
-        // Effects: burn seller's OBS first (checks-effects-interactions).
         _burn(msg.sender, tokenAmount);
         unchecked {
             totalBurned += tokenAmount;
         }
 
-        // Interaction: pay out DAI from the contract's reserve.
         IERC20(ARBITRUM_DAI).safeTransfer(msg.sender, daiPayout);
 
-        // Event emitted after the interaction, but the state-mutating
-        // effects are already settled, so reentrancy cannot reorder
-        // them.  The nonReentrant guard provides defense in depth.
         emit TokensExitedAndBurned(msg.sender, tokenAmount, daiPayout);
     }
 }

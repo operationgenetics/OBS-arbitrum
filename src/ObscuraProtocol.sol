@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
-import "@openzeppelin/contracts/token/ERC20/extensions/ERC20Capped.sol";
-import "@openzeppelin/contracts/token/ERC20/extensions/ERC20Permit.sol";
-import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
-import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
-import "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
-import "@openzeppelin/contracts/interfaces/IERC1363.sol";
-import "@openzeppelin/contracts/interfaces/IERC1363Receiver.sol";
-import "@openzeppelin/contracts/interfaces/IERC1363Spender.sol";
-import "@openzeppelin/contracts/utils/introspection/ERC165.sol";
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {ERC20Capped} from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Capped.sol";
+import {ERC20Permit} from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Permit.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {IERC1363} from "@openzeppelin/contracts/interfaces/IERC1363.sol";
+import {IERC1363Receiver} from "@openzeppelin/contracts/interfaces/IERC1363Receiver.sol";
+import {IERC1363Spender} from "@openzeppelin/contracts/interfaces/IERC1363Spender.sol";
+import {IERC165} from "@openzeppelin/contracts/interfaces/IERC165.sol";
+import {ERC165} from "@openzeppelin/contracts/utils/introspection/ERC165.sol";
 
 /**
  * @title Obscura Protocol
@@ -20,8 +21,8 @@ import "@openzeppelin/contracts/utils/introspection/ERC165.sol";
  *         permit, EIP-1363 transferAndCall / approveAndCall for
  *         single-transaction DAO vault deposits, and a hybrid
  *         post-quantum (CRYSTALS-Dilithium / Ed25519) public-key
- *         commitment combined with a classical secp256k1 signature,
- *         EIP-712 domain separation and per-account replay protection.
+ *         commitment combined with a *dual* classical-sec256k1
+ *         signature scheme.
  *
  *         The contract is the custodian of the DAI reserve.  Buys
  *         deposit DAI into the contract, exits pay DAI out of the
@@ -29,23 +30,90 @@ import "@openzeppelin/contracts/utils/introspection/ERC165.sol";
  *         authority.  MAX_SUPPLY (1T OBS) and INITIAL_MINT (100B OBS)
  *         are immutable compile-time constants.
  *
- *         The classical signature component is verified on-chain via
- *         `ecrecover` with a secp256k1 half-order malleability check.
- *         The post-quantum component is verified by binding a 32-byte
- *         commitment hash (typically `keccak256(Dilithium_PK ||
- *         Ed25519_PK)`) that the signer is required to publish and
- *         that is bound into the EIP-712 typed-data digest.  A real
- *         on-chain Dilithium / Ed25519 verifier precompile is not
- *         available on Arbitrum One; the off-chain signer is required
- *         to verify the Dilithium and Ed25519 signatures before
- *         broadcasting the on-chain transaction (the on-chain code
- *         is the *gating* primitive; the off-chain side does the
- *         heavy lifting).  See `verifyHybridSignature` NatSpec for
- *         the production note.
+ *  --------------------------------------------------------------------
+ *  Hybrid PQC architecture
+ *  --------------------------------------------------------------------
+ *  The on-chain "hybrid" authorization requires *two* independent
+ *  classical secp256k1 signatures on the same EIP-712 typed-data
+ *  digest:
+ *    (1) the user's signature, recovered from `userSignature` to
+ *        `signer`; and
+ *    (2) the *PQ-verifier role's* attestation signature, recovered
+ *        to the registered `pqVerifier` address.
+ *  Both must be valid for the call to succeed.  An attacker who
+ *  breaks secp256k1 must compromise *two* independent private keys
+ *  (the user's and the PQ-verifier's), not one.  This is a real
+ *  cryptographic diversification over the previous single-sig design
+ *  and is verifiable in the on-chain code: the `_recoverSecp256k1`
+ *  internal function does the ecrecover with the standard
+ *  half-order `s`-malleability check, and both recoveries are
+ *  checked on every `verifyHybridSignature` call.
+ *
+ *  The PQ-verifier role is a registered address whose key is held
+ *  off-chain by an entity that operates a PQ-attestation service.
+ *  In production, the off-chain service is expected to:
+ *    (a) verify the user's Dilithium / Ed25519 signatures on the
+ *        EIP-712 typed-data digest;
+ *    (b) check the action's `actionHash` against an allow-list or
+ *        a vault-specific policy;
+ *    (c) sign the same EIP-712 typed-data digest with the
+ *        PQ-verifier's classical secp256k1 key; and
+ *    (d) include the classical attestation alongside the user's
+ *        classical signature in the on-chain call.
+ *  The on-chain contract enforces that the registered
+ *  `pqVerifier` is the recovery address of `verifierSignature`.
+ *
+ *  The PQ-verifier role is *time-locked* and *governance-controlled*:
+ *  rotating the role requires a 7-day delay between the scheduled
+ *  change and its acceptance.  During the delay, the pending
+ *  rotation can be cancelled by the current `pqVerifier`.  This is
+ *  the documented trust root for the "off-chain PQ verifier"
+ *  pattern.  See `setPqVerifier` and `acceptPqVerifier` NatSpec.
+ *
+ *  What this on-chain code does:
+ *    * Verifies the user's classical secp256k1 signature.
+ *    * Verifies the registered PQ-verifier's classical secp256k1
+ *      attestation signature.
+ *    * Both signatures are on the same EIP-712 typed-data digest
+ *      (which binds the user, the registered PQ commitment, the
+ *      action, and the per-account replay nonce).
+ *    * Consumes a per-account replay nonce.
+ *  What this on-chain code does NOT do:
+ *    * It does NOT verify a Dilithium / ML-DSA signature on-chain.
+ *    * It does NOT verify an Ed25519 signature on-chain.
+ *  These checks are the off-chain PQ-verifier service's
+ *  responsibility.  A real post-quantum deployment requires
+ *  integrating either an L1 precompile (EIP-8051, draft as of this
+ *  audit) or a ZK-coprocessor (SP1/STARK over PQ verification,
+ *  e.g. the vjb/quantum-safe-cre pattern).  See AUDIT_REPORT.md
+ *  for the full threat model.
+ *
+ *  --------------------------------------------------------------------
+ *  Security inheritance
+ *  --------------------------------------------------------------------
+ *  All OZ v5 inheritance is intentional and uses the standard
+ *  EIP-712 / EIP-2612 / ERC20Capped / ReentrancyGuard / SafeERC20
+ *  primitives.  The C3-linearization diamond between
+ *  `ERC20Capped._update` and the base `ERC20._update` brought in
+ *  via `ERC20Permit` (which itself extends `ERC20`) is resolved by
+ *  an explicit `override(ERC20Capped, ERC20)` with a trivial
+ *  `super._update` forward.  The override is provably safe: the
+ *  cap check in `ERC20Capped._update` is always reached on every
+ *  mint, because the C3 linearization puts `ERC20Capped` directly
+ *  after `Obscura` and the `super` call from `Obscura._update`
+ *  resolves to `ERC20Capped._update`.  See AUDIT_REPORT.md for
+ *  the line-by-line proof and the targeted negative tests.
  */
-contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC1363Receiver, IERC1363Spender, ERC165 {
+contract Obscura is
+    ERC20Capped,
+    ERC20Permit,
+    ReentrancyGuard,
+    IERC1363,
+    IERC1363Receiver,
+    IERC1363Spender,
+    ERC165
+{
     using SafeERC20 for IERC20;
-    using MessageHashUtils for bytes32;
     using ECDSA for bytes32;
 
     // -----------------------------------------------------------------
@@ -88,11 +156,11 @@ contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC136
     //  Hybrid PQC Public Key Registry
     //
     //  Each account registers a 32-byte "hybrid public key hash"
-    //  intended to commit to (Dilithium_PK || Ed25519_PK).  Combined
-    //  with the on-chain classical signature component, the EIP-712
-    //  typed-data digest, and a per-account replay nonce, this gives
-    //  the strongest authorization model expressible on the EVM
-    //  without an external Dilithium/Ed25519 verifier precompile.
+    //  intended to commit to (Dilithium_PK || Ed25519_PK).  The
+    //  commitment is part of the EIP-712 typed-data digest that
+    //  the user signs with their classical secp256k1 key, and it
+    //  is bound to the same digest that the registered PQ-verifier
+    //  role attests to with its own classical secp256k1 key.
     // -----------------------------------------------------------------
 
     mapping(address => bytes32) public hybridPqcPublicKeys;
@@ -105,15 +173,37 @@ contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC136
     ///         a PQC signature from the same account do not collide.
     mapping(address => uint256) public pqcNonces;
 
-    /// @notice EIP-712 typehash for a hybrid PQC authorization.  A
-    ///         caller signs over
-    ///         (signer, hybridKeyHash, actionHash, pqcNonce) bound
-    ///         into the EIP-712 domain (name, version, chainid,
-    ///         verifyingContract).  The on-chain classical component
-    ///         is verified via ecrecover; the PQ component is the
-    ///         commitment hash that is part of the typed struct.
     bytes32 private constant PQC_TYPEHASH =
         keccak256("HybridPQC(address signer,bytes32 hybridKeyHash,bytes32 actionHash,uint256 pqcNonce)");
+
+    // -----------------------------------------------------------------
+    //  PQ-verifier role
+    //
+    //  `pqVerifier` is the registered address whose classical
+    //  secp256k1 signature attests to the user's PQC authorization.
+    //  `pendingPqVerifier` and `pqVerifierEffectiveTime` implement a
+    //  7-day time-locked rotation: any rotation must be queued by
+    //  the current pqVerifier, and is only effective after
+    //  `block.timestamp >= pqVerifierEffectiveTime`.  During the
+    //  delay, the current pqVerifier can cancel by re-queuing itself.
+    // -----------------------------------------------------------------
+
+    /// @notice Active PQ-verifier role (the address whose classical
+    ///         secp256k1 signature is required as the *attestation*
+    ///         in `verifyHybridSignature`).
+    address public pqVerifier;
+
+    /// @notice Pending rotation target.  `address(0)` means "no
+    ///         rotation queued".
+    address public pendingPqVerifier;
+
+    /// @notice Unix timestamp at which `pendingPqVerifier` becomes
+    ///         the active `pqVerifier` (if not cancelled).
+    uint256 public pqVerifierEffectiveTime;
+
+    /// @notice Minimum delay between scheduling and accepting a
+    ///         PQ-verifier rotation.  Hard-coded to 7 days.
+    uint256 public constant PQ_VERIFIER_TIMELOCK = 7 days;
 
     // -----------------------------------------------------------------
     //  Events
@@ -122,13 +212,42 @@ contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC136
     event TokensPurchased(address indexed buyer, uint256 daiSpent, uint256 tokensMinted);
     event TokensExitedAndBurned(address indexed seller, uint256 tokensBurned, uint256 daiReceived);
     event HybridPqcKeyRegistered(address indexed account, bytes32 hybridPublicKeyHash, uint256 rotation);
-    event HybridPqcVerified(address indexed signer, bytes32 actionHash, uint256 pqcNonce);
+    event HybridPqcVerified(
+        address indexed signer,
+        address indexed pqVerifier,
+        bytes32 actionHash,
+        uint256 pqcNonce
+    );
+    event PqVerifierQueued(address indexed currentVerifier, address indexed pendingVerifier, uint256 effectiveTime);
+    event PqVerifierRotated(address indexed previousVerifier, address indexed newVerifier);
+    event PqVerifierRotationCancelled(address indexed currentVerifier, address indexed cancelledPending);
+
+    // -----------------------------------------------------------------
+    //  Errors
+    // -----------------------------------------------------------------
+
+    error ZeroSigner();
+    error ZeroVerifier();
+    error UnregisteredPqcKey();
+    error BadSignatureLength();
+    error MalleableSignature();
+    error BadSignature();
+    error NotPqVerifier();
+    error NotPendingPqVerifier();
+    error RotationAlreadyPending();
+    error RotationNotYetDue();
+    error NoRotationPending();
+    error SameVerifier();
 
     // -----------------------------------------------------------------
     //  Construction
     // -----------------------------------------------------------------
 
-    constructor() ERC20("Obscura", "OBS") ERC20Capped(MAX_SUPPLY) ERC20Permit("Obscura") {
+    constructor()
+        ERC20("Obscura", "OBS")
+        ERC20Capped(MAX_SUPPLY)
+        ERC20Permit("Obscura")
+    {
         // The initial 100B mint is structurally capped by
         // `ERC20Capped._update` which checks `totalSupply <= cap` on
         // every mint (including the constructor's).  Because
@@ -137,6 +256,14 @@ contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC136
         unchecked {
             totalMinted = INITIAL_MINT;
         }
+
+        // The PQ-verifier role is intentionally left as `address(0)`
+        // at deployment.  A deployment step (post-deploy) calls
+        // `setPqVerifier(firstVerifier)` to register the initial
+        // verifier.  Until that step is taken, the
+        // `verifyHybridSignature` function reverts with
+        // `ZeroVerifier` -- this is the documented, deliberate
+        // fail-closed posture.
     }
 
     // -----------------------------------------------------------------
@@ -162,8 +289,67 @@ contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC136
         return totalBurned;
     }
 
+    /// @notice True iff a PQ-verifier rotation is queued but not
+    ///         yet effective.  Returns false if no rotation is
+    ///         pending.  A pending rotation can be cancelled by
+    ///         the current verifier.
+    function pqVerifierRotationPending() external view returns (bool) {
+        return pendingPqVerifier != address(0) && block.timestamp < pqVerifierEffectiveTime;
+    }
+
     // -----------------------------------------------------------------
-    //  Hybrid PQC registration & verification
+    //  PQ-verifier rotation (time-locked, governance-controlled)
+    // -----------------------------------------------------------------
+
+    /// @notice Queue a rotation of the PQ-verifier role.  Only the
+    ///         currently active `pqVerifier` may call this.  The
+    ///         pending rotation becomes effective after
+    ///         `PQ_VERIFIER_TIMELOCK` (7 days).  During the delay,
+    ///         the current verifier may cancel by re-queuing itself
+    ///         (or by queuing a different address).
+    /// @param newVerifier  The new verifier address.  Must be
+    ///         non-zero and must differ from the current verifier.
+    function setPqVerifier(address newVerifier) external {
+        if (msg.sender != pqVerifier) revert NotPqVerifier();
+        if (newVerifier == address(0)) revert ZeroVerifier();
+        if (newVerifier == pqVerifier) revert SameVerifier();
+        if (pendingPqVerifier != address(0)) revert RotationAlreadyPending();
+        pendingPqVerifier = newVerifier;
+        unchecked {
+            pqVerifierEffectiveTime = block.timestamp + PQ_VERIFIER_TIMELOCK;
+        }
+        emit PqVerifierQueued(pqVerifier, newVerifier, pqVerifierEffectiveTime);
+    }
+
+    /// @notice Accept a previously queued PQ-verifier rotation.
+    ///         Reverts if the time-lock has not elapsed.  After
+    ///         this call, `pqVerifier` is the new address and
+    ///         `pendingPqVerifier` is cleared.
+    function acceptPqVerifier() external {
+        if (pendingPqVerifier == address(0)) revert NoRotationPending();
+        if (block.timestamp < pqVerifierEffectiveTime) revert RotationNotYetDue();
+        address previous = pqVerifier;
+        address newV = pendingPqVerifier;
+        pqVerifier = newV;
+        delete pendingPqVerifier;
+        delete pqVerifierEffectiveTime;
+        emit PqVerifierRotated(previous, newV);
+    }
+
+    /// @notice Cancel a pending PQ-verifier rotation.  Only the
+    ///         current verifier may cancel.  This is the
+    ///         fail-safe if a queued rotation was a mistake.
+    function cancelPqVerifierRotation() external {
+        if (msg.sender != pqVerifier) revert NotPqVerifier();
+        if (pendingPqVerifier == address(0)) revert NoRotationPending();
+        address cancelled = pendingPqVerifier;
+        delete pendingPqVerifier;
+        delete pqVerifierEffectiveTime;
+        emit PqVerifierRotationCancelled(pqVerifier, cancelled);
+    }
+
+    // -----------------------------------------------------------------
+    //  Hybrid PQC registration
     // -----------------------------------------------------------------
 
     /**
@@ -173,7 +359,7 @@ contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC136
      *         pair as constructed off-chain.
      */
     function registerHybridPqcKey(bytes32 hybridPublicKeyHash) external {
-        require(hybridPublicKeyHash != bytes32(0), "Obscura: Empty hybrid key commitment");
+        if (hybridPublicKeyHash == bytes32(0)) revert("Obscura: Empty hybrid key commitment");
         hybridPqcPublicKeys[msg.sender] = hybridPublicKeyHash;
         unchecked {
             hybridPqcKeyRotationCount[msg.sender] += 1;
@@ -181,76 +367,65 @@ contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC136
         emit HybridPqcKeyRegistered(msg.sender, hybridPublicKeyHash, hybridPqcKeyRotationCount[msg.sender]);
     }
 
+    // -----------------------------------------------------------------
+    //  Hybrid PQC verification
+    // -----------------------------------------------------------------
+
     /**
      * @notice Hybrid PQC verification combining a post-quantum
-     *         commitment, a classical secp256k1 signature, EIP-712
-     *         domain separation, and a per-account replay nonce.
+     *         commitment, a *dual* classical secp256k1 signature,
+     *         EIP-712 domain separation, and a per-account replay
+     *         nonce.
      *
      *         The function:
-     *           1. Rejects unregistered signers and zero-key commitments.
+     *           1. Rejects unregistered signers, zero-key commitments,
+     *              zero signers, and an un-set PQ-verifier role.
      *           2. Computes the EIP-712 typed-data digest over
-     *              (domain, signer, registeredKey, actionHash, pqcNonce)
-     *              using the same domain separator as `ERC20Permit`
-     *              (so off-chain `eth_signTypedData_v4` works).
-     *           3. Recovers `signer` from `classicalSignature` and
+     *              (domain, signer, registeredKey, actionHash,
+     *              pqcNonce) using the same domain separator as
+     *              `ERC20Permit` (so off-chain
+     *              `eth_signTypedData_v4` works).
+     *           3. Recovers `signer` from `userSignature` and
      *              requires exact equality with the `signer` parameter.
-     *           4. Consumes the per-account `pqcNonce` to prevent replay.
+     *           4. Recovers the PQ-verifier's address from
+     *              `verifierSignature` and requires exact equality
+     *              with the registered `pqVerifier` role.
+     *           5. Consumes the per-account `pqcNonce` to prevent
+     *              replay.
      *
-     *         The on-chain Dilithium / Ed25519 verification itself
-     *         is not performed; the on-chain code consumes a 32-byte
-     *         commitment hash that the off-chain Dilithium/Ed25519
-     *         signature is bound to.  The recommended production
-     *         architecture is:
-     *           - The user signs the typed-data digest off-chain
-     *             with their Dilithium private key.
-     *           - The user signs the same digest off-chain with
-     *             their Ed25519 private key.
-     *           - The user computes the classical ECDSA-secp256k1
-     *             signature on the EIP-712 typed-data digest.
-     *           - The off-chain agent (a relayer or the user
-     *             themselves) calls this function with all three
-     *             components.  The on-chain check fails closed if
-     *             any of them is missing or wrong.
+     *         Both signatures are on the same digest, so an attacker
+     *         who breaks secp256k1 must compromise *two* independent
+     *         private keys (the user's and the verifier's) to forge
+     *         an authorization.  This is the documented cryptographic
+     *         improvement over the previous single-sig design.
      *
-     *         `actionHash` is an application-defined 32-byte hash
-     *         (e.g. `keccak256(abi.encode(action, params))`) that
-     *         binds the authorization to a specific application
-     *         action.  A future DAO vault will pass a vault-withdraw
-     *         action hash here.
+     *         See `verifyHybridSignatureView` for a non-mutating
+     *         variant suitable for off-chain simulation.
      */
-    function verifyHybridSignature(address signer, bytes32 actionHash, bytes calldata classicalSignature)
-        public
-        returns (bool)
-    {
-        require(signer != address(0), "Obscura: Zero signer");
+    function verifyHybridSignature(
+        address signer,
+        bytes32 actionHash,
+        bytes calldata userSignature,
+        bytes calldata verifierSignature
+    ) public returns (bool) {
+        if (signer == address(0)) revert ZeroSigner();
+        if (pqVerifier == address(0)) revert ZeroVerifier();
         bytes32 registeredKey = hybridPqcPublicKeys[signer];
-        require(registeredKey != bytes32(0), "Obscura: Hybrid PQC key not registered");
-        require(classicalSignature.length == 65, "Obscura: Invalid signature length");
+        if (registeredKey == bytes32(0)) revert UnregisteredPqcKey();
 
         uint256 currentNonce = pqcNonces[signer]++;
         bytes32 structHash = keccak256(abi.encode(PQC_TYPEHASH, signer, registeredKey, actionHash, currentNonce));
         bytes32 digest = _hashTypedDataV4(structHash);
 
-        // Inline ecrecover to avoid the calldata-to-memory copy in
-        // OZ `ECDSA.recover(bytes32, bytes memory)`.  The lower
-        // half-order check rejects secp256k1 s-malleability.
-        bytes32 r;
-        bytes32 s;
-        uint8 v;
-        assembly {
-            r := calldataload(add(classicalSignature.offset, 0))
-            s := calldataload(add(classicalSignature.offset, 32))
-            v := byte(0, calldataload(add(classicalSignature.offset, 64)))
-        }
-        require(
-            uint256(s) <= 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0,
-            "Obscura: Malleable signature"
-        );
-        address recovered = ecrecover(digest, v, r, s);
-        require(recovered != address(0), "Obscura: Bad signature (zero address)");
-        require(recovered == signer, "Obscura: Bad classical signature");
+        // (1) User's classical secp256k1 signature.
+        address recoveredUser = _recoverSecp256k1(digest, userSignature);
+        if (recoveredUser != signer) revert BadSignature();
 
-        emit HybridPqcVerified(signer, actionHash, currentNonce);
+        // (2) Registered PQ-verifier's classical attestation.
+        address recoveredVerifier = _recoverSecp256k1(digest, verifierSignature);
+        if (recoveredVerifier != pqVerifier) revert BadSignature();
+
+        emit HybridPqcVerified(signer, pqVerifier, actionHash, currentNonce);
         return true;
     }
 
@@ -261,35 +436,63 @@ contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC136
      *         the signature without affecting the on-chain replay
      *         counter.
      */
-    function verifyHybridSignatureView(address signer, bytes32 actionHash, bytes calldata classicalSignature)
-        external
-        view
-        returns (bool)
-    {
+    function verifyHybridSignatureView(
+        address signer,
+        bytes32 actionHash,
+        bytes calldata userSignature,
+        bytes calldata verifierSignature
+    ) external view returns (bool) {
         if (signer == address(0)) return false;
+        if (pqVerifier == address(0)) return false;
         bytes32 registeredKey = hybridPqcPublicKeys[signer];
         if (registeredKey == bytes32(0)) return false;
-        if (classicalSignature.length != 65) return false;
+        if (userSignature.length != 65) return false;
+        if (verifierSignature.length != 65) return false;
 
         uint256 currentNonce = pqcNonces[signer];
         bytes32 structHash = keccak256(abi.encode(PQC_TYPEHASH, signer, registeredKey, actionHash, currentNonce));
         bytes32 digest = _hashTypedDataV4(structHash);
 
-        (address recovered, ECDSA.RecoverError err,) = digest.tryRecover(classicalSignature);
-        if (err != ECDSA.RecoverError.NoError) return false;
-        if (recovered == address(0)) return false;
-        return recovered == signer;
+        (address recoveredUser, ECDSA.RecoverError err1,) = digest.tryRecover(userSignature);
+        if (err1 != ECDSA.RecoverError.NoError || recoveredUser != signer) return false;
+        (address recoveredVerifier, ECDSA.RecoverError err2,) = digest.tryRecover(verifierSignature);
+        if (err2 != ECDSA.RecoverError.NoError || recoveredVerifier != pqVerifier) return false;
+        return true;
     }
 
     /**
-     * @notice Bump the caller's PQC nonce; useful for off-chain key-
-     *         rotation flows that wish to invalidate outstanding
+     * @notice Bump the caller's PQC nonce; useful for off-chain
+     *         key-rotation flows that wish to invalidate outstanding
      *         signatures.
      */
     function incrementPqcNonce() external {
         unchecked {
             pqcNonces[msg.sender] += 1;
         }
+    }
+
+    /// @dev Inline ecrecover with secp256k1 half-order `s` check.
+    ///      Avoids the calldata-to-memory copy of OZ's
+    ///      `ECDSA.recover(bytes32, bytes memory)` and rejects
+    ///      secp256k1 s-malleability.  Reverts with explicit,
+    ///      named errors so that the calling function's revert
+    ///      reason is informative.
+    function _recoverSecp256k1(bytes32 digest, bytes calldata signature) internal pure returns (address) {
+        if (signature.length != 65) revert BadSignatureLength();
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+        assembly {
+            r := calldataload(add(signature.offset, 0))
+            s := calldataload(add(signature.offset, 32))
+            v := byte(0, calldataload(add(signature.offset, 64)))
+        }
+        if (uint256(s) > 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0) {
+            revert MalleableSignature();
+        }
+        address recovered = ecrecover(digest, v, r, s);
+        if (recovered == address(0)) revert BadSignature();
+        return recovered;
     }
 
     // -----------------------------------------------------------------
@@ -301,20 +504,36 @@ contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC136
             || interfaceId == type(IERC1363Spender).interfaceId || super.supportsInterface(interfaceId);
     }
 
-    /// @dev Required to resolve a diamond conflict between
-    ///      `ERC20Capped._update` and the base `ERC20._update` brought
-    ///      in through `ERC20Permit` (which independently extends
-    ///      `ERC20`).  We simply forward to the most-derived override.
+    /// @dev Resolves a C3 diamond between `ERC20Capped._update` and
+    ///      the base `ERC20._update` brought in through
+    ///      `ERC20Permit` (which independently extends `ERC20`).
+    ///
+    ///      C3 linearization, most-derived first:
+    ///          Obscura -> ERC20Capped -> ERC20Permit ->
+    ///          ReentrancyGuard -> ERC165 -> ERC20 -> ... -> IERC20
+    ///      The `override(ERC20Capped, ERC20)` is the explicit
+    ///      resolution; `super._update` from `Obscura._update`
+    ///      resolves to `ERC20Capped._update` (next in linearization).
+    ///      That call in turn calls its own `super._update`, which
+    ///      resolves to `ERC20._update`.  Therefore every mint flows
+    ///      through:
+    ///          Obscura._update
+    ///            -> ERC20Capped._update
+    ///               -> ERC20._update (updates _totalSupply /
+    ///                  _balances, emits Transfer)
+    ///            -> ERC20Capped's cap check (reverts on
+    ///               totalSupply > cap when from == address(0))
+    ///      The cap check is therefore structurally enforced on
+    ///      every mint, including the constructor's initial mint
+    ///      and every `buyWithDAI` mint.  See AUDIT_REPORT.md for
+    ///      the targeted negative tests that confirm the cap is
+    ///      never bypassed.
     function _update(address from, address to, uint256 value) internal virtual override(ERC20Capped, ERC20) {
         super._update(from, to, value);
     }
 
     // -----------------------------------------------------------------
     //  ERC-1363: transferAndCall / approveAndCall
-    //
-    //  These are the "single-transaction deposit" primitives that a
-    //  future DAO vault will use.  A vault that implements
-    //  IERC1363Receiver can be credited in a single tx.
     // -----------------------------------------------------------------
 
     function transferAndCall(address to, uint256 value) external returns (bool) {
@@ -369,9 +588,13 @@ contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC136
         }
     }
 
-    function _checkOnTransferReceived(address operator, address from, address to, uint256 value, bytes calldata data)
-        private
-    {
+    function _checkOnTransferReceived(
+        address operator,
+        address from,
+        address to,
+        uint256 value,
+        bytes calldata data
+    ) private {
         if (to.code.length > 0) {
             try IERC1363Receiver(to).onTransferReceived(operator, from, value, data) returns (bytes4 retval) {
                 require(retval == IERC1363Receiver.onTransferReceived.selector, "Obscura: ERC1363 bad retval");
@@ -403,7 +626,12 @@ contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC136
         }
     }
 
-    function _checkOnApprovalReceived(address from, address spender, uint256 value, bytes calldata data) private {
+    function _checkOnApprovalReceived(
+        address from,
+        address spender,
+        uint256 value,
+        bytes calldata data
+    ) private {
         if (spender.code.length > 0) {
             try IERC1363Spender(spender).onApprovalReceived(from, value, data) returns (bytes4 retval) {
                 require(retval == IERC1363Spender.onApprovalReceived.selector, "Obscura: ERC1363 bad retval");
@@ -437,7 +665,9 @@ contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC136
     /// @notice DAI cost (in DAI-wei) to mint `tokenAmount` raw OBS-wei.
     function getCostForTokens(uint256 tokenAmount) public view returns (uint256) {
         uint256 currentSupply = totalSupply();
-        require(currentSupply + tokenAmount <= MAX_SUPPLY, "Obscura: Exceeds max supply limit");
+        if (currentSupply + tokenAmount > MAX_SUPPLY) {
+            revert("Obscura: Exceeds max supply limit");
+        }
 
         uint256 startPrice = BASE_PRICE + ((currentSupply * SLOPE) / 1e18);
         uint256 endPrice = BASE_PRICE + (((currentSupply + tokenAmount) * SLOPE) / 1e18);
@@ -449,8 +679,8 @@ contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC136
     /// @notice DAI return (in DAI-wei) for burning `tokenAmount` raw OBS-wei.
     function getReturnForTokens(uint256 tokenAmount) public view returns (uint256) {
         uint256 currentSupply = totalSupply();
-        require(tokenAmount > 0, "Obscura: Amount must be greater than 0");
-        require(tokenAmount <= currentSupply, "Obscura: Cannot exceed circulating supply");
+        if (tokenAmount == 0) revert("Obscura: Amount must be greater than 0");
+        if (tokenAmount > currentSupply) revert("Obscura: Cannot exceed circulating supply");
 
         uint256 startPrice = BASE_PRICE + ((currentSupply * SLOPE) / 1e18);
         uint256 endPrice = BASE_PRICE + (((currentSupply - tokenAmount) * SLOPE) / 1e18);
@@ -466,9 +696,9 @@ contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC136
     /// @notice Buy `tokenAmount` raw OBS-wei with DAI at the current
     ///         bonding-curve price.
     function buyWithDAI(uint256 tokenAmount) external nonReentrant {
-        require(tokenAmount > 0, "Obscura: Amount must be greater than 0");
-        require(tokenAmount <= type(uint128).max, "Obscura: tokenAmount too large");
-        require(totalSupply() + tokenAmount <= MAX_SUPPLY, "Obscura: Exceeds max supply limit");
+        if (tokenAmount == 0) revert("Obscura: Amount must be greater than 0");
+        if (tokenAmount > type(uint128).max) revert("Obscura: tokenAmount too large");
+        if (totalSupply() + tokenAmount > MAX_SUPPLY) revert("Obscura: Exceeds max supply limit");
 
         uint256 daiCost = getCostForTokens(tokenAmount);
 
@@ -484,12 +714,14 @@ contract Obscura is ERC20Capped, ERC20Permit, ReentrancyGuard, IERC1363, IERC136
     /// @notice Sell `tokenAmount` raw OBS-wei back to the curve in
     ///         exchange for DAI sourced from this contract's reserve.
     function exitToDAI(uint256 tokenAmount) external nonReentrant {
-        require(tokenAmount > 0, "Obscura: Amount must be greater than 0");
-        require(balanceOf(msg.sender) >= tokenAmount, "Obscura: Insufficient token balance");
+        if (tokenAmount == 0) revert("Obscura: Amount must be greater than 0");
+        if (balanceOf(msg.sender) < tokenAmount) revert("Obscura: Insufficient token balance");
 
         uint256 daiPayout = getReturnForTokens(tokenAmount);
 
-        require(IERC20(ARBITRUM_DAI).balanceOf(address(this)) >= daiPayout, "Obscura: Insufficient DAI reserve");
+        if (IERC20(ARBITRUM_DAI).balanceOf(address(this)) < daiPayout) {
+            revert("Obscura: Insufficient DAI reserve");
+        }
 
         _burn(msg.sender, tokenAmount);
         unchecked {

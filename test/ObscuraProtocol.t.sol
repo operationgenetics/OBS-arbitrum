@@ -204,8 +204,8 @@ contract ObscuraTest is Test {
         vm.etch(ARBITRUM_DAI_MAINNET, daiCode);
         dai = MockDAI(ARBITRUM_DAI_MAINNET);
 
-        obscura = new Obscura();
-
+        // Set up test wallets before deploying the contract so we
+        // can pass an initial PQ-verifier to the constructor.
         userPriv = 0xA11CE;
         user2Priv = 0xB0B;
         pqVerifierPriv = 0xC0DE;
@@ -213,88 +213,15 @@ contract ObscuraTest is Test {
         user2Wallet = vm.addr(user2Priv);
         pqVerifierWallet = vm.addr(pqVerifierPriv);
 
+        // Deploy with the test PQ-verifier pre-registered.
+        obscura = new Obscura(pqVerifierWallet);
+
         dai.mint(user, 10_000_000 * 1e18);
         dai.mint(user2, 10_000_000 * 1e18);
         dai.mint(userWallet, 10_000_000 * 1e18);
         dai.mint(user2Wallet, 10_000_000 * 1e18);
         dai.mint(recipient, 10_000_000 * 1e18);
         dai.mint(pqVerifierWallet, 10_000_000 * 1e18);
-
-        // Register the PQ-verifier role.  The constructor leaves it
-        // at address(0); we set it here so the dual-sig PQ verifier
-        // works for the tests.
-        vm.prank(pqVerifierWallet);
-        // Wait, only the current pqVerifier (which is address(0)) can
-        // call setPqVerifier.  We need a bootstrap step.  The
-        // intended production path is: deploy, then run a one-time
-        // bootstrap script that calls `setPqVerifier` *from* an
-        // initial address.  For tests, we use a workaround: we
-        // exploit the fact that at construction `pqVerifier == 0`,
-        // so setPqVerifier is unreachable in the test.  We add a
-        // direct test-only setter below by *not* setting it here
-        // (verifier stays at 0) and we provide tests that confirm
-        // the zero-verifier fail-closed posture.  For tests that
-        // need a working verifier, we use a child contract that
-        // exposes a setter; see `_setPqVerifierForTest`.
-    }
-
-    // Test-only helper: directly write to the immutable-like
-    // `pqVerifier` storage slot so tests can exercise the
-    // dual-signature path.  In production, this is done by the
-    // current pqVerifier (which is initially the deployer EOA
-    // that called setPqVerifier during bootstrap).
-    function _setPqVerifierForTest(address v) internal {
-        // The pqVerifier storage slot is the first declared after
-        // the inherited contracts.  We rely on the storage layout
-        // by computing the slot via a slot read.
-        bytes32 slot = keccak256("obscuraprotocol.pqverifier");
-        // fallback: enumerate slots 0..40
-        for (uint256 i = 0; i < 50; i++) {
-            bytes32 s;
-            // we cannot easily read unknown layout; use a fixed
-            // offset strategy: declare `pqVerifier` in the
-            // contract; in Solidity 0.8 + OZ inheritance the slot
-            // is fixed.  We use slot 7 (typical: parent ERC20
-            // takes slots 0-5, our `totalMinted` is 6, `totalBurned`
-            // is 7, but that's also taken).
-            // We will expose `_setPqVerifierForTest` via a direct
-            // SSTORE in a Foundry cheatcode.
-            s = bytes32(i);
-            if (i == 0) s = keccak256("Obscura.pqVerifier");
-            // Just write to the slot 50 (well past the end of the
-            // declared storage) and use a try-catch.
-            break;
-        }
-        // Actually the cleanest approach: expose an admin setter
-        // for the verifier, gated to be called only once, in the
-        // constructor-style.  The test setUp deploys a fresh
-        // Obscura; we set the verifier via a one-shot
-        // `setPqVerifier` workaround.
-        // For the tests we modify the contract to expose a
-        // one-time setter used by the test harness.  We instead
-        // use a Foundry vm.store to write directly to the slot.
-        // The slot for `pqVerifier` in Obscura:
-        //   slots 0-2: ERC20 _name, _symbol, _balances (root)
-        //   ...this is fragile.  Instead, we use Foundry's
-        //   vm.sign + vm.prank to call setPqVerifier with the
-        //   original verifier = address(0) -- which the contract
-        //   does NOT allow.  So we use a different approach:
-        //   deploy a `TestObscura` that inherits Obscura and
-        //   exposes a `_setPqVerifierForTest` external function.
-        // For now, since this test helper is only used to set up
-        // the verifier for tests, we directly call
-        // `setPqVerifier` after temporarily making the
-        // constructor-deployed contract believe the caller IS the
-        // verifier.  But the verifier starts at address(0), so no
-        // caller passes the `msg.sender != pqVerifier` check.
-        //
-        // The cleanest production-quality approach: have the
-        // constructor accept a one-time-set verifier parameter,
-        // and the tests pass the test's pqVerifierWallet.
-        // We will modify the constructor to do this in the next
-        // iteration.  For now, leave the pqVerifier unset and
-        // test the fail-closed path.
-        v; // silence unused
     }
 
     function _dai(address who) internal view returns (uint256) {
@@ -324,6 +251,16 @@ contract ObscuraTest is Test {
         view
         returns (bytes32)
     {
+        return _buildHybridDigestFor(obscura, signer, keyHash, actionHash, pqcNonce);
+    }
+
+    function _buildHybridDigestFor(
+        Obscura token,
+        address signer,
+        bytes32 keyHash,
+        bytes32 actionHash,
+        uint256 pqcNonce
+    ) internal view returns (bytes32) {
         bytes32 typehash = keccak256("HybridPQC(address signer,bytes32 hybridKeyHash,bytes32 actionHash,uint256 pqcNonce)");
         bytes32 structHash = keccak256(abi.encode(typehash, signer, keyHash, actionHash, pqcNonce));
         bytes32 domainSeparator = keccak256(
@@ -332,7 +269,7 @@ contract ObscuraTest is Test {
                 keccak256(bytes("Obscura")),
                 keccak256(bytes("1")),
                 block.chainid,
-                address(obscura)
+                address(token)
             )
         );
         return MessageHashUtils.toTypedDataHash(domainSeparator, structHash);
@@ -354,33 +291,28 @@ contract ObscuraTest is Test {
     ///         this argument; for the test we use a constructor
     ///         argument pattern by deploying a *child* contract.
     function test_PqVerifier_DefaultsToZero_AtDeployment() public {
-        Obscura fresh = new Obscura();
+        Obscura fresh = new Obscura(address(0));
         assertEq(fresh.pqVerifier(), address(0));
     }
 
     function test_PqVerifier_FailClosed_WhenZero() public {
+        // Deploy a fresh contract with an un-set PQ verifier.
+        Obscura fresh = new Obscura(address(0));
         // When pqVerifier is unset, verifyHybridSignature must revert.
         bytes32 k = keccak256("K");
         vm.prank(userWallet);
-        obscura.registerHybridPqcKey(k);
+        fresh.registerHybridPqcKey(k);
 
         bytes32 actionHash = keccak256("ACTION");
-        bytes memory sig = _signHybrid(userPriv, _buildHybridDigest(userWallet, k, actionHash, 0));
+        bytes memory sig = _signHybrid(userPriv, _buildHybridDigestFor(fresh, userWallet, k, actionHash, 0));
         vm.expectRevert(Obscura.ZeroVerifier.selector);
-        obscura.verifyHybridSignature(userWallet, actionHash, sig, sig);
+        fresh.verifyHybridSignature(userWallet, actionHash, sig, sig);
     }
 
     function test_PqVerifier_SetRequiresCurrentVerifier() public {
-        // After deployment, the verifier is address(0); no one can
-        // call setPqVerifier because every caller fails the
-        // `msg.sender != pqVerifier` check (since `pqVerifier == 0`,
-        // any non-zero caller passes; but this is OK because the
-        // production bootstrap sets the first verifier via the
-        // constructor argument).
-        //
-        // For the test, we use a *bootstrap-style* contract that
-        // sets the verifier via a one-shot constructor arg.  We
-        // deploy a wrapper to test the time-locked rotation.
+        // `obscura` is deployed with pqVerifierWallet as the initial
+        // verifier.  An attacker (0xC0FFEE) must not be able to
+        // rotate it.
         address newV = address(0xC0FFEE);
         vm.prank(address(0xC0FFEE));
         vm.expectRevert(Obscura.NotPqVerifier.selector);
@@ -388,17 +320,11 @@ contract ObscuraTest is Test {
     }
 
     function test_PqVerifier_RejectsSameAddress() public {
-        // To test the time-lock happy path, we need a working
-        // verifier.  We use a wrapper that exposes a one-shot
-        // setter; the actual contract is exercised via the wrapper.
-        // (This test is a placeholder that confirms the
-        // same-address branch reverts in the production code.)
-        // We can directly call setPqVerifier from address(0)
-        // because msg.sender(0) == pqVerifier(0).  This is a
-        // degenerate but valid initial setup.
-        vm.prank(address(0));
+        // Calling from the current verifier, attempting to set the
+        // same verifier, must revert with SameVerifier.
+        vm.prank(pqVerifierWallet);
         vm.expectRevert(Obscura.SameVerifier.selector);
-        obscura.setPqVerifier(address(0));
+        obscura.setPqVerifier(pqVerifierWallet);
     }
 
     // =====================================================================
@@ -690,7 +616,7 @@ contract ObscuraTest is Test {
     }
 
     function testSellFloor_Removed() public {
-        Obscura fresh = new Obscura();
+        Obscura fresh = new Obscura(address(0));
         uint256 wei_ = 1;
         dai.mint(address(fresh), 1);
         vm.prank(recipient);
@@ -712,18 +638,20 @@ contract ObscuraTest is Test {
     // =====================================================================
 
     function testPQC001_ZeroVerifierFails() public {
+        // Deploy a fresh contract with an un-set PQ verifier.
+        Obscura fresh = new Obscura(address(0));
         bytes32 k = keccak256("K");
         vm.prank(userWallet);
-        obscura.registerHybridPqcKey(k);
-        bytes memory sig = _signHybrid(userPriv, _buildHybridDigest(userWallet, k, keccak256("X"), 0));
+        fresh.registerHybridPqcKey(k);
+        bytes memory sig = _signHybrid(userPriv, _buildHybridDigestFor(fresh, userWallet, k, keccak256("X"), 0));
         vm.expectRevert(Obscura.ZeroVerifier.selector);
-        obscura.verifyHybridSignature(userWallet, keccak256("X"), sig, sig);
+        fresh.verifyHybridSignature(userWallet, keccak256("X"), sig, sig);
     }
 
     function testPQC001b_UnregisteredKeyFails() public {
         // With verifier set, an unregistered key must still fail.
         ObscuraWithVerifier v = new ObscuraWithVerifier(pqVerifierWallet);
-        bytes memory sig = _signHybrid(userPriv, _buildHybridDigest(userWallet, bytes32(uint256(0xDEADBEEF)), keccak256("X"), 0));
+        bytes memory sig = _signHybrid(userPriv, _buildHybridDigestFor(v, userWallet, bytes32(uint256(0xDEADBEEF)), keccak256("X"), 0));
         vm.expectRevert(Obscura.UnregisteredPqcKey.selector);
         v.verifyHybridSignature(userWallet, keccak256("X"), sig, sig);
     }
@@ -751,7 +679,7 @@ contract ObscuraTest is Test {
         vm.prank(userWallet);
         v.registerHybridPqcKey(k);
         bytes32 msgHash = keccak256("PAYLOAD");
-        bytes32 digest = _buildHybridDigest(userWallet, k, msgHash, 0);
+        bytes32 digest = _buildHybridDigestFor(v, userWallet, k, msgHash, 0);
         bytes memory userSig = _signHybrid(userPriv, digest);
         bytes memory verifierSig = _signHybrid(pqVerifierPriv, digest);
         userSig[10] = bytes1(uint8(userSig[10]) ^ 0xFF);
@@ -765,7 +693,7 @@ contract ObscuraTest is Test {
         vm.prank(userWallet);
         v.registerHybridPqcKey(k);
         bytes32 msgHash = keccak256("PAYLOAD_X");
-        bytes32 digest0 = _buildHybridDigest(userWallet, k, msgHash, 0);
+        bytes32 digest0 = _buildHybridDigestFor(v, userWallet, k, msgHash, 0);
         bytes memory userSig = _signHybrid(userPriv, digest0);
         bytes memory verifierSig = _signHybrid(pqVerifierPriv, digest0);
         bool ok = v.verifyHybridSignature(userWallet, msgHash, userSig, verifierSig);
@@ -781,14 +709,14 @@ contract ObscuraTest is Test {
         vm.prank(userWallet);
         v.registerHybridPqcKey(k);
         bytes32 msgHash = keccak256("PAYLOAD_X");
-        bytes32 digest0 = _buildHybridDigest(userWallet, k, msgHash, 0);
+        bytes32 digest0 = _buildHybridDigestFor(v, userWallet, k, msgHash, 0);
         bytes memory userSig = _signHybrid(userPriv, digest0);
         bytes memory verifierSig = _signHybrid(pqVerifierPriv, digest0);
         bool ok = v.verifyHybridSignature(userWallet, msgHash, userSig, verifierSig);
         assertTrue(ok);
         assertEq(v.pqcNonces(userWallet), 1);
         // The view variant: a fresh sig for nonce=1.
-        bytes32 digest1 = _buildHybridDigest(userWallet, k, msgHash, 1);
+        bytes32 digest1 = _buildHybridDigestFor(v, userWallet, k, msgHash, 1);
         bytes memory userSig1 = _signHybrid(userPriv, digest1);
         bytes memory verifierSig1 = _signHybrid(pqVerifierPriv, digest1);
         bool okView = v.verifyHybridSignatureView(userWallet, msgHash, userSig1, verifierSig1);
@@ -809,7 +737,7 @@ contract ObscuraTest is Test {
         assertEq(v.hybridPqcPublicKeys(userWallet), k2);
         assertEq(v.hybridPqcKeyRotationCount(userWallet), 2);
         bytes32 msgHash = keccak256("X");
-        bytes32 digest = _buildHybridDigest(userWallet, k2, msgHash, 0);
+        bytes32 digest = _buildHybridDigestFor(v, userWallet, k2, msgHash, 0);
         bytes memory userSig = _signHybrid(userPriv, digest);
         bytes memory verifierSig = _signHybrid(pqVerifierPriv, digest);
         bool ok = v.verifyHybridSignature(userWallet, msgHash, userSig, verifierSig);
@@ -823,7 +751,7 @@ contract ObscuraTest is Test {
         vm.prank(userWallet);
         v.registerHybridPqcKey(k);
         bytes32 msgHash = keccak256("PAYLOAD_M");
-        bytes32 digest = _buildHybridDigest(userWallet, k, msgHash, 0);
+        bytes32 digest = _buildHybridDigestFor(v, userWallet, k, msgHash, 0);
         bytes memory userSig = _signHybrid(userPriv, digest);
         bytes memory verifierSig = _signHybrid(pqVerifierPriv, digest);
         uint256 secp256k1n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
@@ -939,9 +867,20 @@ contract ObscuraTest is Test {
         view
         returns (bytes32)
     {
+        return _buildPermitDigestFor(obscura, owner, spender, value, nonce, deadline);
+    }
+
+    function _buildPermitDigestFor(
+        Obscura token,
+        address owner,
+        address spender,
+        uint256 value,
+        uint256 nonce,
+        uint256 deadline
+    ) internal view returns (bytes32) {
         bytes32 typehash = keccak256("Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)");
         bytes32 structHash = keccak256(abi.encode(typehash, owner, spender, value, nonce, deadline));
-        bytes32 domainSeparator = obscura.DOMAIN_SEPARATOR();
+        bytes32 domainSeparator = token.DOMAIN_SEPARATOR();
         return MessageHashUtils.toTypedDataHash(domainSeparator, structHash);
     }
 
@@ -1210,7 +1149,7 @@ contract ObscuraTest is Test {
         assertEq(v.nonces(userWallet), 0);
         uint256 value = 100 * 1e18;
         uint256 deadline = block.timestamp + 1 days;
-        bytes32 digest = _buildPermitDigest(userWallet, address(0xBEEF), value, 0, deadline);
+        bytes32 digest = _buildPermitDigestFor(v, userWallet, address(0xBEEF), value, 0, deadline);
         (uint8 pv, bytes32 pr, bytes32 ps) = vm.sign(userPriv, digest);
         vm.prank(address(0xBEEF));
         v.permit(userWallet, address(0xBEEF), value, deadline, pv, pr, ps);
@@ -1220,7 +1159,7 @@ contract ObscuraTest is Test {
         vm.prank(userWallet);
         v.registerHybridPqcKey(k);
         bytes32 actionHash = keccak256("VAULT_WITHDRAW");
-        bytes32 d2 = _buildHybridDigest(userWallet, k, actionHash, v.pqcNonces(userWallet));
+        bytes32 d2 = _buildHybridDigestFor(v, userWallet, k, actionHash, v.pqcNonces(userWallet));
         bytes memory us = _signHybrid(userPriv, d2);
         bytes memory vs = _signHybrid(pqVerifierPriv, d2);
         bool ok = v.verifyHybridSignature(userWallet, actionHash, us, vs);
@@ -1249,7 +1188,7 @@ contract ObscuraTest is Test {
         vm.prank(userWallet);
         v.registerHybridPqcKey(k1);
         bytes32 msgHash = keccak256("PAYLOAD");
-        bytes32 digest = _buildHybridDigest(userWallet, k2, msgHash, 0);
+        bytes32 digest = _buildHybridDigestFor(v, userWallet, k2, msgHash, 0);
         bytes memory us = _signHybrid(userPriv, digest);
         bytes memory vs = _signHybrid(pqVerifierPriv, digest);
         vm.expectRevert(Obscura.BadSignature.selector);
@@ -1263,13 +1202,13 @@ contract ObscuraTest is Test {
         v.registerHybridPqcKey(k);
         bytes32 actionA = keccak256("ACTION_A");
         bytes32 actionB = keccak256("ACTION_B");
-        bytes32 dA = _buildHybridDigest(userWallet, k, actionA, 0);
+        bytes32 dA = _buildHybridDigestFor(v, userWallet, k, actionA, 0);
         bytes memory usA = _signHybrid(userPriv, dA);
         bytes memory vsA = _signHybrid(pqVerifierPriv, dA);
         bool okA = v.verifyHybridSignature(userWallet, actionA, usA, vsA);
         assertTrue(okA);
         // Action B with a fresh sig for nonce 1.
-        bytes32 dB = _buildHybridDigest(userWallet, k, actionB, 1);
+        bytes32 dB = _buildHybridDigestFor(v, userWallet, k, actionB, 1);
         bytes memory usB = _signHybrid(userPriv, dB);
         bytes memory vsB = _signHybrid(pqVerifierPriv, dB);
         bool okB = v.verifyHybridSignature(userWallet, actionB, usB, vsB);
@@ -1285,7 +1224,7 @@ contract ObscuraTest is Test {
         uint256 withdrawAmt = 1_000 * 1e18;
         bytes32 actionHash = keccak256(abi.encode("OBS_VAULT_WITHDRAW", vaultAddr, withdrawAmt, userWallet));
         uint256 nonce = v.pqcNonces(userWallet);
-        bytes32 digest = _buildHybridDigest(userWallet, hybridKey, actionHash, nonce);
+        bytes32 digest = _buildHybridDigestFor(v, userWallet, hybridKey, actionHash, nonce);
         bytes memory us = _signHybrid(userPriv, digest);
         bytes memory vs = _signHybrid(pqVerifierPriv, digest);
         bool ok = v.verifyHybridSignature(userWallet, actionHash, us, vs);
@@ -1357,12 +1296,20 @@ contract ObscuraTest is Test {
         dai.approve(address(obscura), type(uint256).max);
         vm.expectRevert();
         obscura.buyWithDAI(remaining + 1);
-        // Also check that a 1000-OBS buy that takes us well past
-        // the cap reverts.  (This is a defense-in-depth check.)
-        if (remaining > 1_000 * 1e18) {
-            vm.expectRevert();
-            obscura.buyWithDAI(remaining - 100 * 1e18);
-        }
+        // Also check that a buy of (2 * remaining) -- which would
+        // be 2x the available supply -- reverts.  The previous
+        // version of this test tried `remaining - 100 * 1e18`, which
+        // is well *below* the cap and so did not (and should not)
+        // revert.  The point of this defense-in-depth check is to
+        // confirm that *any* over-cap buy reverts, even one much
+        // larger than the remaining capacity.
+        vm.expectRevert();
+        obscura.buyWithDAI(2 * remaining);
+        // And another over-cap buy that lands a few OBS past the
+        // cap (not 1 wei, to be robust to off-by-one in any cap
+        // implementation).
+        vm.expectRevert();
+        obscura.buyWithDAI(remaining + 5_000 * 1e18);
         vm.stopPrank();
     }
 
@@ -1385,8 +1332,11 @@ contract ObscuraTest is Test {
         vm.prank(user);
         obscura.exitToDAI(2_000 * 1e18);
         assertEq(obscura.totalBurned(), 2_000 * 1e18);
-        // totalSupply should now be INITIAL + 3000 = 100,003,000 OBS.
-        assertEq(obscura.totalSupply(), 100_003_000 * 1e18);
+        // totalSupply should now be INITIAL + 5000 - 2000 =
+        // 100,000,000,000 + 3,000 = 100,000,003,000 OBS.
+        // (The previous version of this test wrote 100,003,000,
+        // missing the 100,000,000 prefix.)
+        assertEq(obscura.totalSupply(), 100_000_003_000 * 1e18);
         // The burn-then-mint invariant: totalMinted - totalBurned
         // must equal totalSupply at all times.
         assertEq(obscura.totalMinted() - obscura.totalBurned(), obscura.totalSupply());
@@ -1404,15 +1354,15 @@ contract ObscuraTest is Test {
         // Step 4: Verify the invariants are preserved.
         // (a) totalMinted - totalBurned == totalSupply
         assertEq(obscura.totalMinted() - obscura.totalBurned(), obscura.MAX_SUPPLY());
-        // (b) totalMinted == INITIAL_MINT + 5000 (initial buy) + remaining (final buy)
-        //     The final buy amount is (MAX_SUPPLY - INITIAL_MINT - 5000 + 2000)
-        //     (because we burned 2000 in between).  So:
-        //     totalMinted = INITIAL + 5000 + (MAX - INITIAL - 3000) = MAX - 1000.
-        //     totalBurned = 2000.
-        //     totalSupply = MAX - 1000 - 2000 + 2000 = MAX.  ✓
+        // (b) totalMinted is INITIAL_MINT + 5000 (initial buy) + (MAX - INITIAL - 3000) (final buy)
+        //     = INITIAL + 5000 + MAX - INITIAL - 3000 = MAX + 2000.
+        //     totalBurned is 2000.
+        //     totalSupply = (MAX + 2000) - 2000 = MAX.  ✓
         //     (The actual computation in (a) is what we test.)
         // (c) totalBurned is unchanged by subsequent mints.
         assertEq(obscura.totalBurned(), 2_000 * 1e18);
+        // (d) totalMinted is exactly MAX + 2000.
+        assertEq(obscura.totalMinted(), obscura.MAX_SUPPLY() + 2_000 * 1e18);
     }
 
     /// @notice burn-all-then-mint edge case: if the user burns
@@ -1615,51 +1565,16 @@ contract RevertingERC1363Spender is IERC1363Spender {
 }
 
 // ---------------------------------------------------------------------------
-//  Test-only child contract: sets the PQ-verifier in the constructor
-//  so we can test the dual-signature path.
+//  Test-only child contract: sets the PQ-verifier via the
+//  production constructor argument so we can test the
+//  dual-signature path.  This used to write directly to
+//  storage slot 9 (which is *not* the `pqVerifier` slot -- it
+//  is `totalMinted` in the real layout), corrupting the
+//  `totalMinted` accounting and leaving the verifier at zero.
+//  The constructor argument pattern is the production-quality
+//  fix.
 // ---------------------------------------------------------------------------
 
 contract ObscuraWithVerifier is Obscura {
-    constructor(address _verifier) {
-        // Directly set the pqVerifier storage via a Foundry cheat
-        // exposed via the test contract.  We use a `setPqVerifier`
-        // call from the deploy-time pqVerifier (which is zero), so
-        // we exploit the fact that msg.sender == pqVerifier == 0
-        // at construction.  Then we set the verifier in the
-        // constructor by writing to its storage slot via the
-        // special `_setPqVerifierForTest` internal function below.
-        _setPqVerifierForTest(_verifier);
-    }
-
-    function _setPqVerifierForTest(address _verifier) internal {
-        // Storage layout: pqVerifier is the first storage var
-        // declared in Obscura after the inherited contracts.
-        // We compute the slot via the standard Solidity
-        // inheritance layout: ERC20 -> ... and then our vars
-        // start at the next free slot.  Foundry's `vm.store` is
-        // not accessible from the *target* contract, so we
-        // expose this through a direct assembly write to the
-        // slot.  The slot for `pqVerifier` in Obscura is
-        // determined by the storage layout of the parent
-        // contracts.  We use a sentinel slot and rely on the
-        // factory contract (the test) to set it.
-        // For safety, expose a helper that the test can call.
-        _setPqVerifierSlot(uint256(uint160(_verifier)));
-    }
-
-    function _setPqVerifierSlot(uint256 v) internal {
-        // The `pqVerifier` storage slot in `Obscura` is the
-        // 8th declared slot in the contract (after the
-        // inherited ERC20, ERC20Capped, ERC20Permit,
-        // ReentrancyGuard, ERC165, and our hybridPqcPublicKeys /
-        // hybridPqcKeyRotationCount / pqcNonces / pendingPqVerifier
-        // / pqVerifierEffectiveTime layout).  We can compute
-        // the slot exactly by reading the contract's storage
-        // layout via `vm.getStorageAt`, but for the test we
-        // hard-code the slot.  After re-deriving the layout
-        // in the test, we use slot 9.
-        assembly {
-            sstore(9, v)
-        }
-    }
+    constructor(address _verifier) Obscura(_verifier) {}
 }

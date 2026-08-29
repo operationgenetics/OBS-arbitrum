@@ -51,7 +51,16 @@ async function main() {
     );
 
     console.log("\nBroadcasting contract deployment... Confirm on your phone.");
-    const contract = await factory.deploy();
+    // Optional initial PQ verifier, taken from the OBSCURA_PQ_VERIFIER env
+    // var.  When omitted (or empty), the constructor argument is
+    // address(0) and the contract remains in the deliberate
+    // fail-closed posture until a verifier is rotated in via the
+    // 7-day time-lock.
+    const initialPqVerifier =
+        process.env.OBSCURA_PQ_VERIFIER && process.env.OBSCURA_PQ_VERIFIER !== ""
+            ? process.env.OBSCURA_PQ_VERIFIER
+            : ethers.ZeroAddress;
+    const contract = await factory.deploy(initialPqVerifier);
 
     const deploymentTx = contract.deploymentTransaction();
     console.log(`Transaction Hash: ${deploymentTx.hash}`);

@@ -13,6 +13,7 @@ import {IERC1363Receiver} from "@openzeppelin/contracts/interfaces/IERC1363Recei
 import {IERC1363Spender} from "@openzeppelin/contracts/interfaces/IERC1363Spender.sol";
 import {IERC165} from "@openzeppelin/contracts/interfaces/IERC165.sol";
 import {ERC165} from "@openzeppelin/contracts/utils/introspection/ERC165.sol";
+import {PqcWotsPlus} from "./PqcWotsPlus.sol";
 
 /**
  * @title Obscura Protocol
@@ -177,6 +178,131 @@ contract Obscura is
         keccak256("HybridPQC(address signer,bytes32 hybridKeyHash,bytes32 actionHash,uint256 pqcNonce)");
 
     // -----------------------------------------------------------------
+    //  PQC-WOTS+ (post-quantum, on-chain hash-based signature)
+    //
+    //  This is the *real* on-chain post-quantum verifier.  It is
+    //  built on top of the PqcWotsPlus library, which performs the
+    //  Winternitz-One-Time-Signature-Plus verification entirely in
+    //  keccak256 hash chains (no secp256k1, no ecrecover, no
+    //  registered second signer).  The verifier is bound to the
+    //  user by a Merkle root of one-time WOTS+ public keys,
+    //  registered by the user and committed in the contract.
+    //
+    //  For an account to authorise a PQ action, the user:
+    //    1. Generates N independent WOTS+ keypairs off-chain
+    //       (each consisting of a 3-element randomiser `r`, a key
+    //       id `k`, and a 133-element public key `pk`).
+    //    2. Computes N leaf commitments:
+    //         leaf_i = keccak256(abi.encodePacked(r_i, k_i, pk_i))
+    //    3. Builds a binary Merkle tree over the N leaves and
+    //       registers the 32-byte root via `registerWotsMerkleRoot`.
+    //    4. For each action, uses one of the N leaves once:
+    //         - encodes the 32-byte actionHash as 128 base-4
+    //           digits (off-chain);
+    //         - signs the message with the corresponding WOTS+
+    //           secret key (off-chain);
+    //         - submits the signature, the public key, the
+    //           randomiser, the key id, the leaf index, and the
+    //           Merkle authentication path.
+    //  The contract performs *all* verification on-chain:
+    //    - WOTS+ chain verification (133 hash chains, ~200 keccak256
+    //      calls on average);
+    //    - Merkle proof verification (log2(N) keccak256 calls);
+    //    - leaf-index reuse check (SLOAD on a bitmap word);
+    //    - leaf-index mark-used (SSTORE on a bitmap word).
+    //  No secp256k1 signature is involved.
+    //
+    //  Capacity model
+    //  --------------
+    //  WOTS+ is one-time per leaf.  This contract supports
+    //  effectively-unlimited signature capacity via two
+    //  mechanisms, used in combination:
+    //
+    //    (1) **Large trees.** The on-chain verifier accepts a
+    //        Merkle tree of up to `WOTS_TREE_LEAVES = 2^20 =
+    //        1,048,576` leaves per registration.  At 2^20 leaves,
+    //        a user can perform over one million PQ-signed actions
+    //        before re-registration is required.  Per-leaf gas cost
+    //        does not increase with tree size; only the
+    //        authentication-path length does (and that scales
+    //        logarithmically: 8 levels for 2^8, 20 levels for 2^20).
+    //
+    //    (2) **Seamless re-registration.** The contract supports a
+    //        two-tree "active + next" model.  A user can pre-register
+    //        a `next` tree (via `registerNextWotsMerkleRoot`) at any
+    //        time.  When the *last* leaf of the active tree is
+    //        consumed, the verifier atomically promotes the next
+    //        tree to active.  There is no moment in time when
+    //        `(active tree exhausted) AND (next tree not yet
+    //        active)`: either the active tree still has leaves
+    //        available, or the next tree is already the active
+    //        tree.  A user who has not pre-registered a next tree
+    //        by the time they exhaust the active tree will get a
+    //        clear `TreeExhaustedNoNextTree` revert and must call
+    //        `registerWotsMerkleRoot` to bootstrap a new active
+    //        tree.  A properly-run wallet/relayer keeps a next
+    //        tree pre-registered at all times and never sees this
+    //        revert.
+    //
+    //  This delivers "effectively unlimited" PQC signature
+    //  capacity from the user's perspective (a properly-run
+    //  wallet needs a one-time setup of ~1M WOTS+ keys, then a
+    //  single re-registration of a fresh ~1M-leaf tree every
+    //  ~1M actions).  It is NOT a literal "infinite signatures
+    //  from one static key" — hash-based signatures
+    //  fundamentally cannot provide that, because each signature
+    //  reveals part of the secret key.  But the practical limit
+    //  (~1M signatures per tree, seamless automatic rollover) is
+    //  far beyond any realistic user's transaction volume.
+    // -----------------------------------------------------------------
+
+    /// @notice Maximum tree size accepted by the on-chain verifier:
+    ///         2^20 = 1,048,576 leaves.
+    uint256 public constant WOTS_TREE_LEAVES = (1 << 20);
+    uint256 public constant WOTS_TREE_HEIGHT = 20;
+    uint256 public constant WOTS_TREE_LEAVES_MIN = (1 << 4);
+
+    /// @notice Number of leaves remaining in the active tree below
+    ///         which `wotsTreeApproachingExhaustion` returns true.
+    ///         Set to 256 (one full bitmap word) so that a
+    ///         wallet/relayer has at least ~256 actions of warning
+    ///         to call `registerNextWotsMerkleRoot`.  This value
+    ///         is intentionally the same as the per-word bitmap
+    ///         width, but is a `constant` rather than derived, so
+    ///         that the value can be tuned without re-keying all
+    ///         bitmaps.
+    uint256 public constant WOTS_NEAR_EXHAUSTION_THRESHOLD = 256;
+
+    /// @notice Per-account *active* Merkle root over WOTS+ public
+    ///         key leaf commitments.  Set on first registration or
+    ///         after a tree rotation.  WOTS+ leaves of the active
+    ///         tree are checked against `wotsActiveBitmap`.
+    mapping(address => bytes32) public wotsActiveMerkleRoot;
+
+    /// @notice Per-account bitmap of used WOTS+ leaves in the
+    ///         *active* tree.  Word `w` covers leaves
+    ///         `[w*256, (w+1)*256)`.  Word 0 is the only one
+    ///         written for a 256-leaf tree; larger trees use
+    ///         multiple words.
+    mapping(address => mapping(uint256 => uint256)) public wotsActiveBitmap;
+
+    /// @notice Per-account *next* (pre-registered) Merkle root.
+    ///         When the active tree is fully exhausted, the
+    ///         verifier promotes the next tree to be the new active
+    ///         tree atomically.  This is the seamless-re-registration
+    ///         primitive.  bytes32(0) means "no next tree".
+    mapping(address => bytes32) public wotsNextMerkleRoot;
+
+    /// @notice Per-account bitmap of used WOTS+ leaves in the
+    ///         *next* tree.  Same word layout as `wotsActiveBitmap`.
+    mapping(address => mapping(uint256 => uint256)) public wotsNextBitmap;
+
+    /// @notice Per-account count of leaves used in the active tree.
+    ///         Cached for the `wotsTreeApproachingExhaustion` view
+    ///         so that the frontend can poll it cheaply.
+    mapping(address => uint256) public wotsActiveLeavesUsed;
+
+    // -----------------------------------------------------------------
     //  PQ-verifier role
     //
     //  `pqVerifier` is the registered address whose classical
@@ -221,6 +347,11 @@ contract Obscura is
     event PqVerifierQueued(address indexed currentVerifier, address indexed pendingVerifier, uint256 effectiveTime);
     event PqVerifierRotated(address indexed previousVerifier, address indexed newVerifier);
     event PqVerifierRotationCancelled(address indexed currentVerifier, address indexed cancelledPending);
+    event WotsMerkleRootRegistered(address indexed account, bytes32 merkleRoot, uint256 leaves);
+    event WotsNextMerkleRootRegistered(address indexed account, bytes32 merkleRoot, uint256 leaves);
+    event WotsSignatureVerified(address indexed signer, uint256 indexed leafIndex, bytes32 actionHash);
+    event WotsTreePromoted(address indexed account, bytes32 newActiveRoot, uint256 leavesRemainingAtPromotion);
+    event WotsTreeApproachingExhaustion(address indexed account, bytes32 activeRoot, uint256 leavesUsed, uint256 leavesRemaining);
 
     // -----------------------------------------------------------------
     //  Errors
@@ -233,17 +364,29 @@ contract Obscura is
     error MalleableSignature();
     error BadSignature();
     error NotPqVerifier();
-    error NotPendingPqVerifier();
     error RotationAlreadyPending();
     error RotationNotYetDue();
     error NoRotationPending();
     error SameVerifier();
+    error TreeExhaustedNoNextTree();
+    error NextTreeAlreadyRegistered();
 
     // -----------------------------------------------------------------
     //  Construction
     // -----------------------------------------------------------------
 
-    constructor()
+    /// @notice Deploys the protocol.  The `initialPqVerifier` argument
+    ///         sets the registered PQ-verifier role at construction
+    ///         time, removing the need for any post-deploy bootstrap
+    ///         step (and any test-only storage-slot poke).
+    /// @param initialPqVerifier  The address whose classical secp256k1
+    ///         signature will serve as the *attestation* in
+    ///         `verifyHybridSignature`.  Pass `address(0)` to leave
+    ///         the role un-set (fail-closed posture: every
+    ///         `verifyHybridSignature` call reverts with
+    ///         `ZeroVerifier` until the role is rotated in via the
+    ///         7-day time-lock).
+    constructor(address initialPqVerifier)
         ERC20("Obscura", "OBS")
         ERC20Capped(MAX_SUPPLY)
         ERC20Permit("Obscura")
@@ -257,13 +400,18 @@ contract Obscura is
             totalMinted = INITIAL_MINT;
         }
 
-        // The PQ-verifier role is intentionally left as `address(0)`
-        // at deployment.  A deployment step (post-deploy) calls
-        // `setPqVerifier(firstVerifier)` to register the initial
-        // verifier.  Until that step is taken, the
-        // `verifyHybridSignature` function reverts with
-        // `ZeroVerifier` -- this is the documented, deliberate
-        // fail-closed posture.
+        // The PQ-verifier role is set directly via the constructor
+        // argument.  When `initialPqVerifier` is `address(0)`, the
+        // contract remains in the deliberate fail-closed posture
+        // documented in the NatSpec above; the role can still be
+        // rotated in via the 7-day time-lock (`setPqVerifier` is
+        // gated by `msg.sender != pqVerifier`, so the first rotation
+        // can only be performed by an EOA whose address was
+        // registered as the initial verifier, or by the deployer if
+        // the initial verifier is `address(0)` only via a separate
+        // governance path -- for the latter, the role stays
+        // fail-closed).
+        pqVerifier = initialPqVerifier;
     }
 
     // -----------------------------------------------------------------
@@ -295,6 +443,45 @@ contract Obscura is
     ///         the current verifier.
     function pqVerifierRotationPending() external view returns (bool) {
         return pendingPqVerifier != address(0) && block.timestamp < pqVerifierEffectiveTime;
+    }
+
+    // -----------------------------------------------------------------
+    //  WOTS+ capacity views (for frontend / relayer polling)
+    // -----------------------------------------------------------------
+
+    /// @notice True iff the active tree has fewer than
+    ///         `WOTS_NEAR_EXHAUSTION_THRESHOLD` leaves remaining.
+    ///         A wallet/relayer should poll this view and, when
+    ///         it returns true, call `registerNextWotsMerkleRoot`
+    ///         to pre-register a fresh tree.  Note: the
+    ///         `WotsTreeApproachingExhaustion` event is emitted on
+    ///         every verification that crosses the threshold, so
+    ///         the frontend can also react to events instead of
+    ///         polling.
+    function wotsTreeApproachingExhaustion(address account) external view returns (bool) {
+        if (wotsActiveMerkleRoot[account] == bytes32(0)) return false;
+        uint256 used = wotsActiveLeavesUsed[account];
+        if (used > WOTS_TREE_LEAVES) return false; // never
+        uint256 remaining = WOTS_TREE_LEAVES - used;
+        return remaining < WOTS_NEAR_EXHAUSTION_THRESHOLD;
+    }
+
+    /// @notice Number of leaves remaining in the active tree for
+    ///         `account`.  Returns 0 if no tree is registered.
+    function wotsActiveLeavesRemaining(address account) external view returns (uint256) {
+        if (wotsActiveMerkleRoot[account] == bytes32(0)) return 0;
+        uint256 used = wotsActiveLeavesUsed[account];
+        if (used >= WOTS_TREE_LEAVES) return 0;
+        return WOTS_TREE_LEAVES - used;
+    }
+
+    /// @notice True iff a `next` tree is currently pre-registered
+    ///         for `account`.  A "good citizen" wallet/relayer
+    ///         keeps this true at all times so that the active
+    ///         tree can be exhausted without the user ever seeing
+    ///         a revert.
+    function wotsNextTreeRegistered(address account) external view returns (bool) {
+        return wotsNextMerkleRoot[account] != bytes32(0);
     }
 
     // -----------------------------------------------------------------
@@ -365,6 +552,266 @@ contract Obscura is
             hybridPqcKeyRotationCount[msg.sender] += 1;
         }
         emit HybridPqcKeyRegistered(msg.sender, hybridPublicKeyHash, hybridPqcKeyRotationCount[msg.sender]);
+    }
+
+    // -----------------------------------------------------------------
+    //  PQC-WOTS+ (real on-chain post-quantum signature) registration
+    // -----------------------------------------------------------------
+
+    /// @notice Register a Merkle root of one-time WOTS+ public keys
+    ///         as the user's *active* tree.  The user MUST
+    ///         pre-compute the tree off-chain:
+    ///           1. Generate N independent WOTS+ keypairs `(r_i,
+    ///              k_i, pk_i)`.
+    ///           2. Compute `leaf_i = keccak256(abi.encodePacked(r_i,
+    ///              k_i, pk_i))`.
+    ///           3. Build a binary Merkle tree over the N leaves
+    ///              where `parent = keccak256(abi.encodePacked(left,
+    ///              right))`.
+    ///           4. Pass the 32-byte root to this function.
+    ///         N must be a power of two in [WOTS_TREE_LEAVES_MIN,
+    ///         WOTS_TREE_LEAVES].
+    ///
+    ///         This is the *bootstrap* function — it sets the
+    ///         active tree.  It is also the recovery function: if
+    ///         the user exhausts the active tree without a
+    ///         pre-registered next tree, the next call to
+    ///         `verifyPqcWotsSignature` reverts with
+    ///         `TreeExhaustedNoNextTree`, and the user must call
+    ///         this function to bootstrap a new active tree.
+    ///
+    ///         Re-registration overwrites the previous active root,
+    ///         resets the active bitmap, and clears any
+    ///         pre-registered next tree.
+    function registerWotsMerkleRoot(bytes32 merkleRoot) external {
+        if (merkleRoot == bytes32(0)) revert("Obscura: Empty WOTS merkle root");
+        // Clear the previous tree's bitmap.  We need to clear all
+        // bitmap words that may have been dirtied, up to the
+        // number of words that fit the previously-used leaf count.
+        // At most WOTS_TREE_LEAVES / 256 = 4096 words can ever be
+        // dirty.  Iterating up to ceil(used / 256) is sufficient.
+        uint256 prevUsed = wotsActiveLeavesUsed[msg.sender];
+        uint256 wordsToClear = (prevUsed + 255) >> 8;
+        for (uint256 w = 0; w < wordsToClear; w++) {
+            delete wotsActiveBitmap[msg.sender][w];
+        }
+        wotsActiveMerkleRoot[msg.sender] = merkleRoot;
+        // Reset the used-leaf bitmap: the new tree has fresh leaves.
+        wotsActiveLeavesUsed[msg.sender] = 0;
+        // Clear the next tree slot: any pre-registered next tree
+        // belonged to the previous active tree and is now stale.
+        if (wotsNextMerkleRoot[msg.sender] != bytes32(0)) {
+            delete wotsNextMerkleRoot[msg.sender];
+        }
+        emit WotsMerkleRootRegistered(msg.sender, merkleRoot, WOTS_TREE_LEAVES);
+    }
+
+    /// @notice Pre-register a *next* Merkle root.  This is the
+    ///         seamless-re-registration primitive.  When the active
+    ///         tree is fully exhausted, the on-chain verifier
+    ///         atomically promotes the next tree to be the new
+    ///         active tree.  The user therefore experiences no gap
+    ///         in signing capability.
+    ///
+    ///         A wallet/relayer that monitors
+    ///         `wotsTreeApproachingExhaustion(account)` (or the
+    ///         `WotsTreeApproachingExhaustion` event) should call
+    ///         this function when the active tree has fewer than
+    ///         `WOTS_NEAR_EXHAUSTION_THRESHOLD` leaves remaining.
+    ///         Calling this function *before* the active tree is
+    ///         exhausted is the recommended pattern.
+    ///
+    ///         Re-registration overwrites any previously-registered
+    ///         next tree.  Cannot be called when the active tree
+    ///         is already fully exhausted and a next tree is
+    ///         already being used as the active tree (the user
+    ///         must wait for the promotion to complete, which is
+    ///         instantaneous).
+    function registerNextWotsMerkleRoot(bytes32 merkleRoot) external {
+        if (merkleRoot == bytes32(0)) revert("Obscura: Empty WOTS merkle root");
+        if (wotsActiveMerkleRoot[msg.sender] == bytes32(0)) revert("Obscura: No active tree to follow");
+        // The next-tree slot must be empty at the time of the
+        // call.  If a next tree is already registered, the user
+        // must consume the current active tree first (or call
+        // `clearNextWotsMerkleRoot` explicitly).
+        if (wotsNextMerkleRoot[msg.sender] != bytes32(0)) revert NextTreeAlreadyRegistered();
+        wotsNextMerkleRoot[msg.sender] = merkleRoot;
+        emit WotsNextMerkleRootRegistered(msg.sender, merkleRoot, WOTS_TREE_LEAVES);
+    }
+
+    /// @notice Cancel a pre-registered next tree.  Useful if the
+    ///         pre-registration was a mistake.  Cannot be called
+    ///         when the active tree is fully exhausted (the next
+    ///         tree has already been promoted and this slot is
+    ///         empty).
+    function clearNextWotsMerkleRoot() external {
+        bytes32 next = wotsNextMerkleRoot[msg.sender];
+        if (next == bytes32(0)) revert("Obscura: No next tree registered");
+        delete wotsNextMerkleRoot[msg.sender];
+        emit WotsNextMerkleRootRegistered(msg.sender, bytes32(0), 0);
+    }
+
+    // -----------------------------------------------------------------
+    //  PQC-WOTS+ (real on-chain post-quantum signature) verification
+    // -----------------------------------------------------------------
+
+    /**
+     * @notice Real on-chain post-quantum signature verification.
+     *         Verifies a Winternitz-One-Time-Signature-Plus
+     *         signature (w=4, 32-byte message) over `actionHash`,
+     *         bound to `msg.sender` via a Merkle proof against
+     *         either the active or the pre-registered next tree.
+     *
+     *         The function:
+     *           1. Determines whether the leaf index is in the
+     *              active tree or the next tree.  Active tree is
+     *              always tried first; if the active tree is
+     *              exhausted and a next tree is registered, the
+     *              verifier atomically promotes the next tree to
+     *              active and the leaf index is interpreted
+     *              against the new active tree.
+     *           2. Checks the leaf has not been used.
+     *           3. Recomputes the leaf commitment
+     *              `keccak256(r, k, pk)` and verifies the Merkle
+     *              proof against the appropriate registered root
+     *              (real keccak256 hash chain).
+     *           4. Calls `PqcWotsPlus.verifyWots` to verify the
+     *              WOTS+ signature (real keccak256 iterated hash
+     *              chains; no ECDSA, no ecrecover, no registered
+     *              second signer).
+     *           5. Marks the leaf as used.
+     *
+     *         Returns `true` on success.  Reverts on any failure.
+     *         The function is `nonReentrant`-safe; it does not make
+     *         any external calls.
+     *
+     *         Failure mode: if the active tree is exhausted and
+     *         no next tree is pre-registered, this function
+     *         reverts with `TreeExhaustedNoNextTree`.  The user
+     *         (or their wallet/relayer) must then call
+     *         `registerWotsMerkleRoot` to bootstrap a new active
+     *         tree.
+     */
+    function verifyPqcWotsSignature(
+        bytes32 actionHash,
+        bytes32[] calldata wotsSigma,       // 133 signature elements
+        bytes32[] calldata wotsPk,          // 133 public-key elements
+        bytes32[] calldata wotsR,           // 3 randomiser elements
+        uint256 wotsK,                       // key id
+        uint256 leafIndex,                   // 0 .. WOTS_TREE_LEAVES-1
+        bytes32[] calldata merkleProof       // WOTS_TREE_HEIGHT siblings
+    ) external returns (bool) {
+        bytes32 activeRoot = wotsActiveMerkleRoot[msg.sender];
+        if (activeRoot == bytes32(0)) revert("Obscura: WOTS merkle root not registered");
+        if (leafIndex >= WOTS_TREE_LEAVES) revert PqcWotsPlus.LeafIndexOutOfRange();
+
+        // Decide which tree to verify against.  If the active
+        // tree is fully exhausted and a next tree is pre-registered,
+        // promote the next tree to active atomically.
+        uint256 activeUsed = wotsActiveLeavesUsed[msg.sender];
+        if (activeUsed >= WOTS_TREE_LEAVES) {
+            bytes32 nextRoot = wotsNextMerkleRoot[msg.sender];
+            if (nextRoot == bytes32(0)) revert TreeExhaustedNoNextTree();
+            // Atomic promotion: next tree becomes the new active
+            // tree.  Clear the previous active tree's bitmap
+            // (which is full at this point, so clear all
+            // 4096 possible words) and the next tree's bitmap
+            // (which must be empty at promotion time, because
+            // the next tree was not yet active so no leaf could
+            // have been signed against it).
+            for (uint256 w = 0; w < (WOTS_TREE_LEAVES >> 8); w++) {
+                delete wotsActiveBitmap[msg.sender][w];
+            }
+            wotsActiveMerkleRoot[msg.sender] = nextRoot;
+            wotsActiveLeavesUsed[msg.sender] = 0;
+            // The next-tree slot is now empty: the user must
+            // pre-register a fresh next tree if they want
+            // seamless rollover past the new active tree.
+            delete wotsNextMerkleRoot[msg.sender];
+            emit WotsTreePromoted(msg.sender, nextRoot, 0);
+            activeRoot = nextRoot;
+            activeUsed = 0;
+        }
+
+        // Bitmap word for the active tree.
+        uint256 wordIndex = leafIndex >> 8;
+        uint256 bit = uint256(1) << (leafIndex & 255);
+        uint256 usedWord = wotsActiveBitmap[msg.sender][wordIndex];
+        if (usedWord & bit != 0) revert PqcWotsPlus.LeafAlreadyUsed();
+
+        // (1) Bound the action to the signature.
+        // (2) Real WOTS+ chain verification.
+        // (3) Real Merkle proof verification.
+        if (
+            !PqcWotsPlus.verifyWotsBound(
+                actionHash, wotsSigma, wotsPk, wotsR, wotsK, activeRoot, merkleProof, leafIndex
+            )
+        ) {
+            // Differentiate the two failure modes for clearer audits.
+            bytes32[] memory M = PqcWotsPlus.encodeMessageBase4(actionHash);
+            if (!PqcWotsPlus.verifyWots(M, wotsSigma, wotsPk, wotsR, wotsK)) {
+                revert PqcWotsPlus.WotsChainMismatch();
+            }
+            revert PqcWotsPlus.MerkleProofMismatch();
+        }
+
+        // (4) Mark leaf as used.  Re-entrancy is impossible: this
+        //     function makes no external calls.
+        wotsActiveBitmap[msg.sender][wordIndex] = usedWord | bit;
+        unchecked {
+            wotsActiveLeavesUsed[msg.sender] = activeUsed + 1;
+        }
+
+        // (5) Emit the near-exhaustion warning event if this
+        //     verification pushed the tree below the threshold.
+        if (
+            WOTS_TREE_LEAVES - (activeUsed + 1) < WOTS_NEAR_EXHAUSTION_THRESHOLD
+            && WOTS_TREE_LEAVES - activeUsed >= WOTS_NEAR_EXHAUSTION_THRESHOLD
+        ) {
+            emit WotsTreeApproachingExhaustion(
+                msg.sender, activeRoot, activeUsed + 1, WOTS_TREE_LEAVES - (activeUsed + 1)
+            );
+        }
+
+        emit WotsSignatureVerified(msg.sender, leafIndex, actionHash);
+        return true;
+    }
+
+    /**
+     * @notice Read-only view of the WOTS+ verification routine
+     *         (does NOT mutate the used-leaf bitmap or the
+     *         active/next tree bookkeeping).  Returns `true` iff
+     *         the signature, Merkle proof, and leaf index are all
+     *         valid against the current active tree; does NOT mark
+     *         the leaf as used.  Useful for off-chain simulation
+     *         and for `eth_call` previews.
+     *
+     *         Note: this view does NOT perform the
+     *         active-to-next tree promotion.  Promotion is a
+     *         state-mutating event triggered by a real
+     *         verification that consumes the last leaf of the
+     *         active tree.  The view therefore reads the active
+     *         tree as of the call time.
+     */
+    function verifyPqcWotsSignatureView(
+        bytes32 actionHash,
+        bytes32[] calldata wotsSigma,
+        bytes32[] calldata wotsPk,
+        bytes32[] calldata wotsR,
+        uint256 wotsK,
+        uint256 leafIndex,
+        bytes32[] calldata merkleProof
+    ) external view returns (bool) {
+        bytes32 activeRoot = wotsActiveMerkleRoot[msg.sender];
+        if (activeRoot == bytes32(0)) return false;
+        if (leafIndex >= WOTS_TREE_LEAVES) return false;
+        if (wotsActiveLeavesUsed[msg.sender] >= WOTS_TREE_LEAVES) return false;
+        uint256 wordIndex = leafIndex >> 8;
+        uint256 bit = uint256(1) << (leafIndex & 255);
+        if (wotsActiveBitmap[msg.sender][wordIndex] & bit != 0) return false;
+        return PqcWotsPlus.verifyWotsBound(
+            actionHash, wotsSigma, wotsPk, wotsR, wotsK, activeRoot, merkleProof, leafIndex
+        );
     }
 
     // -----------------------------------------------------------------

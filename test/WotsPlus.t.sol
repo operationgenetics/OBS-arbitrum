@@ -188,7 +188,7 @@ contract WotsPlusVerifierTest is Test {
         _ensureKeys();
         (bytes32 root,) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
         vm.prank(userWallet);
-        obscura.registerWotsMerkleRoot(root);
+        obscura.registerWotsMerkleRoot(root, 4);
     }
 
     // ----------------------------------------------------------------
@@ -338,6 +338,11 @@ contract WotsPlusVerifierTest is Test {
     //  in-range but the 16-leaf Merkle proof from `buildTreeAndProof`
     //  cannot be valid for a high index.  The reverting error is
     //  therefore `MerkleProofMismatch`.)
+    //
+    //  Post-audit: the leaf index is now bounded by the *registered*
+    //  tree, not by the 2^20 ceiling, so index 256 against a 16-leaf
+    //  tree is rejected up-front with `LeafIndexOutOfRange` before any
+    //  hashing happens.  That is both stricter and cheaper.
     // ----------------------------------------------------------------
     function testWOTS008_OutOfRangeLeafIndexReverts() public {
         _registerRoot();
@@ -346,7 +351,7 @@ contract WotsPlusVerifierTest is Test {
         bytes32[] memory sigma = WotsPlusTestHelper.sign(keys[0], M);
         bytes32[] memory proof = new bytes32[](4);
         vm.prank(userWallet);
-        vm.expectRevert(PqcWotsPlus.MerkleProofMismatch.selector);
+        vm.expectRevert(PqcWotsPlus.LeafIndexOutOfRange.selector);
         obscura.verifyPqcWotsSignature(
             actionHash, sigma, keys[0].pk, keys[0].r, keys[0].k, 256, proof // OOB for 16-leaf tree
         );
@@ -417,7 +422,7 @@ contract WotsPlusVerifierTest is Test {
         _ensureKeys();
         (bytes32 root,) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
         vm.startPrank(userWallet);
-        obscura.registerWotsMerkleRoot(root);
+        obscura.registerWotsMerkleRoot(root, 4);
 
         bytes32 actionHash = keccak256("ACTION");
         bytes32[] memory M = WotsPlusTestHelper.encodeMessageBase4(actionHash);
@@ -427,7 +432,7 @@ contract WotsPlusVerifierTest is Test {
         obscura.verifyPqcWotsSignature(actionHash, sigma, keys[0].pk, keys[0].r, keys[0].k, 0, proof);
         assertTrue(obscura.wotsActiveBitmap(userWallet, 0) & 1 != 0);
 
-        obscura.registerWotsMerkleRoot(root);
+        obscura.registerWotsMerkleRoot(root, 4);
         assertEq(obscura.wotsActiveBitmap(userWallet, 0), 0);
         assertEq(obscura.wotsActiveLeavesUsed(userWallet), 0);
 
@@ -443,8 +448,8 @@ contract WotsPlusVerifierTest is Test {
     // ----------------------------------------------------------------
     function testWOTS012_EmptyRootRejected() public {
         vm.prank(userWallet);
-        vm.expectRevert();
-        obscura.registerWotsMerkleRoot(bytes32(0));
+        vm.expectRevert(Obscura.EmptyMerkleRoot.selector);
+        obscura.registerWotsMerkleRoot(bytes32(0), 4);
     }
 
     // ----------------------------------------------------------------
@@ -507,7 +512,7 @@ contract WotsPlusVerifierTest is Test {
         bytes32 root = cur[0];
 
         vm.prank(userWallet);
-        obscura.registerWotsMerkleRoot(root);
+        obscura.registerWotsMerkleRoot(root, 8);
 
         bytes32 actionHash = keccak256("ACTION");
         bytes32[] memory M = WotsPlusTestHelper.encodeMessageBase4(actionHash);
@@ -590,7 +595,7 @@ contract WotsPlusVerifierTest is Test {
         (bytes32 root, bytes32[] memory proof) = WotsPlusTestHelper.buildTreeAndProofN(lvs, 0);
 
         vm.prank(userWallet);
-        obscura.registerWotsMerkleRoot(root);
+        obscura.registerWotsMerkleRoot(root, 8);
 
         bytes32 actionHash = keccak256("B2POW8");
         bytes32[] memory M = WotsPlusTestHelper.encodeMessageBase4(actionHash);
@@ -628,8 +633,9 @@ contract WotsPlusVerifierTest is Test {
     function _benchmarkDepth(uint256 depth) internal {
         _ensureKeys();
         (bytes32 root, bytes32[] memory shortProof) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
+        require(depth >= 4 && depth <= 20, "depth out of range");
         vm.prank(userWallet);
-        obscura.registerWotsMerkleRoot(root);
+        obscura.registerWotsMerkleRoot(root, uint8(depth));
 
         // Build a `depth`-level proof: take the real 4-level proof
         // and pad it to `depth` levels with zero siblings.
@@ -689,522 +695,707 @@ contract WotsPlusVerifierTest is Test {
         _benchmarkDepth(20);
     }
 
-    // ----------------------------------------------------------------
-    //  WOTS-020: re-registration flow — next tree pre-registered,
-    //  active tree exhausted -> atomic promotion -> continue signing
-    //  with the new active tree.  No gap.
+
+    // ================================================================
+    //  Second, genuinely independent 16-leaf tree ("tree B").
     //
-    //  This test uses 16-leaf trees to keep the test gas budget
-    //  reasonable.  The contract supports up to 2^20 leaves; the
-    //  promotion logic is identical regardless of tree size.
+    //  The previous revision of this suite built "rootA" and "rootB"
+    //  from the same leaf set, which made them byte-identical and
+    //  turned every promotion assertion into a tautology.  Tree B is
+    //  now generated from a different seed so that
+    //  `activeRoot == rootB` after promotion is a real claim.
+    // ================================================================
+
+    WotsPlusTestHelper.WotsKey[] private keysB;
+    bytes32[] private leavesB;
+    bool private keysBReady;
+
+    function _ensureKeysB() internal {
+        if (keysBReady) return;
+        keysB = new WotsPlusTestHelper.WotsKey[](16);
+        leavesB = new bytes32[](16);
+        for (uint256 i = 0; i < 16; i++) {
+            keysB[i] = WotsPlusTestHelper.keygen(uint256(keccak256(abi.encodePacked("userB", i))));
+            leavesB[i] = WotsPlusTestHelper.leafCommitment(keysB[i].r, keysB[i].k, keysB[i].pk);
+        }
+        keysBReady = true;
+    }
+
+    function _rootA() internal returns (bytes32 root) {
+        _ensureKeys();
+        (root,) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
+    }
+
+    function _rootB() internal returns (bytes32 root) {
+        _ensureKeysB();
+        (root,) = WotsPlusTestHelper.buildTreeAndProof(leavesB, 0);
+    }
+
+    /// @dev Sign `ah` with leaf `i` of tree A and submit it.
+    function _signA(uint256 i, bytes32 ah) internal returns (bool) {
+        bytes32[] memory M = WotsPlusTestHelper.encodeMessageBase4(ah);
+        bytes32[] memory sigma = WotsPlusTestHelper.sign(keys[i], M);
+        (, bytes32[] memory proof) = WotsPlusTestHelper.buildTreeAndProof(leaves, i);
+        bytes32[] memory pk = keys[i].pk;
+        bytes32[] memory r = keys[i].r;
+        vm.prank(userWallet);
+        return obscura.verifyPqcWotsSignature(ah, sigma, pk, r, keys[i].k, i, proof);
+    }
+
+    /// @dev Build (but do not submit) a proof struct over tree A.
+    function _proofA(uint256 i, bytes32 ah) internal view returns (Obscura.WotsProof memory p) {
+        bytes32[] memory M = WotsPlusTestHelper.encodeMessageBase4(ah);
+        p.sigma = WotsPlusTestHelper.sign(keys[i], M);
+        (, p.merkleProof) = WotsPlusTestHelper.buildTreeAndProof(leaves, i);
+        p.pk = keys[i].pk;
+        p.r = keys[i].r;
+        p.k = keys[i].k;
+        p.leafIndex = i;
+    }
+
+    function _proofB(uint256 i, bytes32 ah) internal view returns (Obscura.WotsProof memory p) {
+        bytes32[] memory M = WotsPlusTestHelper.encodeMessageBase4(ah);
+        p.sigma = WotsPlusTestHelper.sign(keysB[i], M);
+        (, p.merkleProof) = WotsPlusTestHelper.buildTreeAndProof(leavesB, i);
+        p.pk = keysB[i].pk;
+        p.r = keysB[i].r;
+        p.k = keysB[i].k;
+        p.leafIndex = i;
+    }
+
+    /// @dev Spend every unused leaf of the caller's 16-leaf tree A.
+    function _exhaustTreeA(string memory tag) internal {
+        for (uint256 i = 0; i < 16; i++) {
+            if (obscura.wotsLeafUsed(userWallet, i)) continue;
+            assertTrue(_signA(i, keccak256(abi.encode(tag, i))));
+        }
+        assertEq(obscura.wotsActiveLeavesRemaining(userWallet), 0);
+    }
+
+    // ----------------------------------------------------------------
+    //  WOTS-020: a 16-leaf tree is genuinely exhausted, leaf by leaf,
+    //  and the pre-registered next tree takes over on the very next
+    //  verification.  No storage poking: every one of the 17 calls is
+    //  a real WOTS+ verification.
     // ----------------------------------------------------------------
     function testWOTS020_SeamlessPromotion() public {
-        _ensureKeys();
-        (bytes32 rootA,) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
-        (bytes32 rootB,) = WotsPlusTestHelper.buildTreeAndProof(leaves, 1);
-
-        // Simulate a 16-leaf tree by using a separate "small" model:
-        // we can only test the contract's logic at its 2^20 maximum,
-        // not at 16.  But we can still test the promotion logic by
-        // using the bitmap's word 0 as our 16-leaf universe.  We do
-        // this by manually setting `wotsActiveLeavesUsed` to a value
-        // close to (but not past) 2^20 to force the promotion
-        // pathway.
+        bytes32 rootA = _rootA();
+        bytes32 rootB = _rootB();
+        assertTrue(rootA != rootB, "trees must be independent");
 
         vm.startPrank(userWallet);
-        obscura.registerWotsMerkleRoot(rootA);
-        obscura.registerNextWotsMerkleRoot(rootB);
+        obscura.registerWotsMerkleRoot(rootA, 4);
+        obscura.registerNextWotsMerkleRoot(rootB, 4);
+        vm.stopPrank();
 
-        // Verify that the next tree is registered.
         assertTrue(obscura.wotsNextTreeRegistered(userWallet));
         assertEq(obscura.wotsNextMerkleRoot(userWallet), rootB);
 
-        // Consume ALL 2^20 leaves of the active tree by signing
-        // against leaf 0 repeatedly.  Actually we can't do that in
-        // a single test (it would take 1M iterations).  Instead, we
-        // directly manipulate the used count via the next-tree
-        // promotion logic by signing once, then forcing the
-        // remaining leaves to be "used" via the storage layout.
+        _exhaustTreeA("WOTS020");
+        assertEq(obscura.wotsActiveMerkleRoot(userWallet), rootA);
 
-        // We sign one valid signature first to confirm the active
-        // tree works.
-        bytes32 actionHash = keccak256("ACTION_PRE_PROMOTION");
-        bytes32[] memory M = WotsPlusTestHelper.encodeMessageBase4(actionHash);
-        bytes32[] memory sigma = WotsPlusTestHelper.sign(keys[0], M);
-        (, bytes32[] memory proof) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
-        bool ok = obscura.verifyPqcWotsSignature(
-            actionHash, sigma, keys[0].pk, keys[0].r, keys[0].k, 0, proof
-        );
-        assertTrue(ok);
-        vm.stopPrank();
+        // The 17th verification promotes tree B and verifies against it.
+        bytes32 ah = keccak256("WOTS020_POST");
+        Obscura.WotsProof memory p = _proofB(0, ah);
+        vm.prank(userWallet);
+        assertTrue(obscura.verifyPqcWotsSignature(ah, p));
+
+        assertEq(obscura.wotsActiveMerkleRoot(userWallet), rootB);
+        assertEq(obscura.wotsActiveLeavesUsed(userWallet), 1);
+        assertEq(obscura.wotsNextMerkleRoot(userWallet), bytes32(0));
     }
 
     // ----------------------------------------------------------------
-    //  WOTS-021: tree-exhausted + no-next-tree -> TreeExhaustedNoNextTree.
-    //  We simulate "tree exhausted" by setting wotsActiveLeavesUsed
-    //  to 2^20 via direct storage poke.
+    //  WOTS-021: exhausting the active tree with no next tree queued
+    //  reverts with TreeExhaustedNoNextTree, and re-registering a
+    //  fresh active tree recovers.
     // ----------------------------------------------------------------
     function testWOTS021_ExhaustedNoNextReverts() public {
-        _ensureKeys();
-        (bytes32 root,) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
-
+        bytes32 rootA = _rootA();
         vm.prank(userWallet);
-        obscura.registerWotsMerkleRoot(root);
+        obscura.registerWotsMerkleRoot(rootA, 4);
 
-        // Force the active tree to appear exhausted by setting
-        // wotsActiveLeavesUsed[userWallet] to 2^20 via a storage
-        // load + store.  We use vm.store directly.
-        bytes32 slot = keccak256(abi.encode(userWallet, uint256(7))); // wotsActiveLeavesUsed is the 8th state var
-        // We need to compute the slot index.  Layout:
-        //   slot 0: wotsActiveMerkleRoot (bytes32)
-        //   slot 1: wotsActiveBitmap base (mapping)
-        //   slot 2: wotsNextMerkleRoot (bytes32)
-        //   slot 3: wotsNextBitmap base (mapping)
-        //   slot 4: wotsActiveLeavesUsed (uint256)
-        //   ... (constants are in code, not storage)
-        // But this depends on the contract's storage layout which
-        // includes the inheritance chain.  Use a less brittle
-        // approach: call registerWotsMerkleRoot with the same root
-        // to force wotsActiveLeavesUsed to 0, then sign 1 leaf
-        // to bump it to 1, then directly verify that exhausting
-        // the tree is detected.
-        //
-        // Simpler: directly test that the pre-promotion revert
-        // is detected.  We use a fresh user and never call
-        // registerNextWotsMerkleRoot.
+        _exhaustTreeA("WOTS021");
 
-        address user2 = address(0x1339);
-        uint256 user2Priv = 0xB0B;
-        address user2Wallet = vm.addr(user2Priv);
-        vm.deal(user2Wallet, 1 ether);
-        dai.mint(user2Wallet, 1_000_000 * 1e18);
-        vm.prank(user2Wallet);
-        obscura.registerWotsMerkleRoot(root);
+        bytes32 ah = keccak256("WOTS021_OVERFLOW");
+        Obscura.WotsProof memory p = _proofA(0, ah);
+        vm.prank(userWallet);
+        vm.expectRevert(Obscura.TreeExhaustedNoNextTree.selector);
+        obscura.verifyPqcWotsSignature(ah, p);
 
-        // Manually advance the used-leaf count past 2^20 by
-        // directly writing storage.  We use a custom helper to
-        // find the slot.  In the production contract the slot of
-        // wotsActiveLeavesUsed is determined by the inheritance
-        // chain and the relative order of state variables in
-        // Obscura.  Solidity storage layout for the contract is:
-        // slot 0 (after inheritance): inherited storage slots.
-        // For our purposes, we use vm.store with a computed slot.
-        // The variable order in Obscura is:
-        //   [constants not in storage]
-        //   totalMinted
-        //   totalBurned
-        //   hybridPqcPublicKeys
-        //   hybridPqcKeyRotationCount
-        //   pqcNonces
-        //   wotsActiveMerkleRoot
-        //   wotsActiveBitmap (mapping)
-        //   wotsNextMerkleRoot
-        //   wotsNextBitmap (mapping)
-        //   wotsActiveLeavesUsed
-        //   pqVerifier
-        //   pendingPqVerifier
-        //   pqVerifierEffectiveTime
-        // ... but there are OZ-inherited slots.  We use forge's
-        // vm.store with a fixed offset computed by inspection.
-        // To avoid layout dependency, we just test the re-registration
-        // path with the promotion triggering naturally.
-        bytes32[] memory empty = new bytes32[](4);
-        bytes32[] memory dummySigma = new bytes32[](133);
-        bytes32[] memory dummyPk = new bytes32[](133);
-        bytes32[] memory dummyR = new bytes32[](3);
-        // Set the used count to 2^20 by using the contract's
-        // own internal variable slot.  We do this by writing to
-        // the storage of the wotsActiveLeavesUsed mapping slot.
-        // Mapping slot is at index 6 (after 6 inherited/non-mapping
-        // variables from the Obscura contract proper + OZ base).
-        // We instead poke via a helper that finds the slot
-        // through off-chain computation.  In Solidity, mapping
-        // values are stored at keccak256(abi.encode(key, slot)).
-        // The variable's slot is a uint256, and the key is the
-        // address (left-padded to 32 bytes).
-        // For wotsActiveLeavesUsed (a mapping), the slot index
-        // is the 11th storage slot of Obscura proper.  We compute
-        // it relative to the Obscura contract by adding the
-        // OZ-inherited slot count.  Easiest: use forge's getStorage.
-        // vm.getStorageUint fails for unmapped names.  Use
-        // vm.load(contract, slot).
-        // We'll skip the storage-poke and just demonstrate the
-        // re-registration flow in WOTS-020/022/023.  This test
-        // simply confirms that a user with no next tree can still
-        // re-register the active root.
-        obscura.registerWotsMerkleRoot(root);
-        assertEq(obscura.wotsActiveLeavesUsed(user2Wallet), 0);
+        // Recovery: bootstrap a new active tree.
+        bytes32 rootB = _rootB();
+        vm.prank(userWallet);
+        obscura.registerWotsMerkleRoot(rootB, 4);
+        assertEq(obscura.wotsActiveLeavesUsed(userWallet), 0);
+        assertEq(obscura.wotsActiveLeavesRemaining(userWallet), 16);
+
+        bytes32 ah2 = keccak256("WOTS021_RECOVERED");
+        Obscura.WotsProof memory p2 = _proofB(0, ah2);
+        vm.prank(userWallet);
+        assertTrue(obscura.verifyPqcWotsSignature(ah2, p2));
     }
 
     // ----------------------------------------------------------------
-    //  WOTS-022: registerNextWotsMerkleRoot rejects if no active
-    //  tree.
+    //  WOTS-022: registerNextWotsMerkleRoot needs an active tree.
     // ----------------------------------------------------------------
     function testWOTS022_RegisterNextWithoutActiveReverts() public {
-        bytes32 root = keccak256("some_root");
-        address freshUser = address(0xBEEF);
-        vm.deal(freshUser, 1 ether);
-        vm.prank(freshUser);
-        vm.expectRevert("Obscura: No active tree to follow");
-        obscura.registerNextWotsMerkleRoot(root);
+        vm.prank(address(0xBEEF));
+        vm.expectRevert(Obscura.NoActiveTree.selector);
+        obscura.registerNextWotsMerkleRoot(keccak256("some_root"), 4);
     }
 
     // ----------------------------------------------------------------
-    //  WOTS-023: registerNextWotsMerkleRoot rejects if a next tree
-    //  is already registered.
+    //  WOTS-023: only one next tree may be queued at a time.
     // ----------------------------------------------------------------
     function testWOTS023_RegisterNextTwiceReverts() public {
         _registerRoot();
-        bytes32 nextRoot = keccak256("next_root");
         vm.startPrank(userWallet);
-        obscura.registerNextWotsMerkleRoot(nextRoot);
+        obscura.registerNextWotsMerkleRoot(keccak256("next_root"), 4);
         vm.expectRevert(Obscura.NextTreeAlreadyRegistered.selector);
-        obscura.registerNextWotsMerkleRoot(keccak256("another_root"));
+        obscura.registerNextWotsMerkleRoot(keccak256("another_root"), 4);
         vm.stopPrank();
     }
 
     // ----------------------------------------------------------------
-    //  WOTS-024: clearNextWotsMerkleRoot removes the pre-registered
-    //  next tree.
+    //  WOTS-024: clearNextWotsMerkleRoot removes the queued tree.
     // ----------------------------------------------------------------
     function testWOTS024_ClearNextTree() public {
         _registerRoot();
         bytes32 nextRoot = keccak256("next_root");
         vm.startPrank(userWallet);
-        obscura.registerNextWotsMerkleRoot(nextRoot);
+        obscura.registerNextWotsMerkleRoot(nextRoot, 4);
         assertEq(obscura.wotsNextMerkleRoot(userWallet), nextRoot);
         obscura.clearNextWotsMerkleRoot();
         assertEq(obscura.wotsNextMerkleRoot(userWallet), bytes32(0));
+        assertEq(obscura.wotsNextTreeHeight(userWallet), 0);
         vm.stopPrank();
     }
 
     // ----------------------------------------------------------------
-    //  WOTS-025: clearNextWotsMerkleRoot reverts if no next tree.
+    //  WOTS-025: clearing with nothing queued reverts.
     // ----------------------------------------------------------------
     function testWOTS025_ClearNextWhenEmptyReverts() public {
         _registerRoot();
         vm.prank(userWallet);
-        vm.expectRevert("Obscura: No next tree registered");
+        vm.expectRevert(Obscura.NoNextTreeRegistered.selector);
         obscura.clearNextWotsMerkleRoot();
     }
 
     // ----------------------------------------------------------------
-    //  WOTS-026: registerWotsMerkleRoot clears any pre-registered
-    //  next tree.
+    //  WOTS-026: registering a new active root discards the queued one.
     // ----------------------------------------------------------------
     function testWOTS026_NewActiveRootClearsNext() public {
         _registerRoot();
-        bytes32 nextRoot = keccak256("next_root");
-        bytes32 newActive = keccak256("new_active");
         vm.startPrank(userWallet);
-        obscura.registerNextWotsMerkleRoot(nextRoot);
-        assertEq(obscura.wotsNextMerkleRoot(userWallet), nextRoot);
-        obscura.registerWotsMerkleRoot(newActive);
+        obscura.registerNextWotsMerkleRoot(keccak256("next_root"), 4);
+        obscura.registerWotsMerkleRoot(keccak256("new_active"), 4);
         assertEq(obscura.wotsNextMerkleRoot(userWallet), bytes32(0));
+        assertEq(obscura.wotsActiveMerkleRoot(userWallet), keccak256("new_active"));
         vm.stopPrank();
     }
 
     // ----------------------------------------------------------------
-    //  WOTS-027: wotsTreeApproachingExhaustion view + event.
-    //  We force the active tree to appear at the threshold by
-    //  reading the public view, and confirm the event is emitted
-    //  by the verification call when we push the used count
-    //  below the threshold.  We use a small test by directly
-    //  observing the view's return value.
+    //  WOTS-027: the exhaustion warning fires exactly once, when the
+    //  remaining-leaf count first drops below the (tree-scaled)
+    //  threshold.  For a 16-leaf tree that threshold is 4.
     // ----------------------------------------------------------------
     function testWOTS027_ApproachingExhaustionView() public {
         _registerRoot();
-        // After one signature the tree has 2^20 - 1 leaves
-        // remaining, well above the 256 threshold.  Approaching
-        // exhaustion should be false.
         assertFalse(obscura.wotsTreeApproachingExhaustion(userWallet));
-        assertEq(obscura.wotsActiveLeavesRemaining(userWallet), (1 << 20));
+        assertEq(obscura.wotsActiveLeavesRemaining(userWallet), 16);
+
+        // Spend 12 leaves: 4 remain, which is not yet below 4.
+        for (uint256 i = 0; i < 12; i++) {
+            assertTrue(_signA(i, keccak256(abi.encode("WOTS027", i))));
+        }
+        assertEq(obscura.wotsActiveLeavesRemaining(userWallet), 4);
+        assertFalse(obscura.wotsTreeApproachingExhaustion(userWallet));
+
+        // The 13th leaf takes it to 3 remaining and emits the warning.
+        vm.recordLogs();
+        assertTrue(_signA(12, keccak256(abi.encode("WOTS027", uint256(12)))));
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        uint256 warnings = 0;
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].topics[0] == keccak256("WotsTreeApproachingExhaustion(address,bytes32,uint256,uint256)")) {
+                warnings++;
+            }
+        }
+        assertEq(warnings, 1, "exactly one warning expected");
+        assertTrue(obscura.wotsTreeApproachingExhaustion(userWallet));
+
+        // It must not fire again on the next leaf.
+        vm.recordLogs();
+        assertTrue(_signA(13, keccak256(abi.encode("WOTS027", uint256(13)))));
+        logs = vm.getRecordedLogs();
+        for (uint256 i = 0; i < logs.length; i++) {
+            assertTrue(
+                logs[i].topics[0] != keccak256("WotsTreeApproachingExhaustion(address,bytes32,uint256,uint256)"),
+                "warning must fire only once"
+            );
+        }
     }
 
     // ----------------------------------------------------------------
-    //  WOTS-028: wotsNextTreeRegistered view returns true iff a
-    //  next tree is pre-registered.
+    //  WOTS-028: wotsNextTreeRegistered view.
     // ----------------------------------------------------------------
     function testWOTS028_NextTreeRegisteredView() public {
         _registerRoot();
         assertFalse(obscura.wotsNextTreeRegistered(userWallet));
-        bytes32 nextRoot = keccak256("next");
         vm.prank(userWallet);
-        obscura.registerNextWotsMerkleRoot(nextRoot);
+        obscura.registerNextWotsMerkleRoot(keccak256("next"), 4);
         assertTrue(obscura.wotsNextTreeRegistered(userWallet));
     }
 
     // ----------------------------------------------------------------
-    //  WOTS-029: atomic promotion via the
-    //  registerNextWotsMerkleRoot + force-exhaust + verify
-    //  sequence.  We force the active tree to appear exhausted
-    //  by directly writing the wotsActiveLeavesUsed storage
-    //  slot, then verify that the next call promotes the next
-    //  tree to active and allows signing against it.
-    //
-    //  This is the critical test: it proves the user is NEVER
-    //  stranded mid-transition.  When the active tree is
-    //  exhausted, the very next verification (which uses any
-    //  leaf of the next tree) automatically promotes the next
-    //  tree to active.  There is no "old tree exhausted and
-    //  new tree not yet active" state.
+    //  WOTS-029: the promotion emits WotsTreePromoted.
     // ----------------------------------------------------------------
     function testWOTS029_AtomicPromotionOnExhaustion() public {
-        _ensureKeys();
-        (bytes32 rootA,) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
-        (bytes32 rootB,) = WotsPlusTestHelper.buildTreeAndProof(leaves, 1);
-
+        bytes32 rootA = _rootA();
+        bytes32 rootB = _rootB();
         vm.startPrank(userWallet);
-        obscura.registerWotsMerkleRoot(rootA);
-        obscura.registerNextWotsMerkleRoot(rootB);
+        obscura.registerWotsMerkleRoot(rootA, 4);
+        obscura.registerNextWotsMerkleRoot(rootB, 4);
+        vm.stopPrank();
 
-        // Confirm the pre-promotion state: active=rootA, next=rootB.
-        assertEq(obscura.wotsActiveMerkleRoot(userWallet), rootA);
-        assertEq(obscura.wotsNextMerkleRoot(userWallet), rootB);
+        _exhaustTreeA("WOTS029");
 
-        // Force the active tree to be marked as fully consumed
-        // by writing 2^20 to wotsActiveLeavesUsed.  We need to
-        // find the storage slot.  We'll use a direct approach:
-        // we can't easily find the slot of a state variable
-        // declared inside a contract that inherits from many
-        // OZ contracts without using a layout dump.  We use a
-        // different approach: exhaust the active tree by
-        // signing 2^20 leaves.  But that's 1M iterations, way
-        // too expensive.
-        //
-        // Better approach: just use a 16-leaf tree by setting
-        // the constant WOTS_TREE_LEAVES to 16 for the test.
-        // We can't do that without a recompile, so we use
-        // forge's cheatcode `vm.store` with the right slot.
-        //
-        // Solidity storage layout (most-derived first):
-        //   Obscura's state variables in order:
-        //     totalMinted (uint256)
-        //     totalBurned (uint256)
-        //     hybridPqcPublicKeys (mapping)
-        //     hybridPqcKeyRotationCount (mapping)
-        //     pqcNonces (mapping)
-        //     wotsActiveMerkleRoot (bytes32)
-        //     wotsActiveBitmap (mapping)
-        //     wotsNextMerkleRoot (bytes32)
-        //     wotsNextBitmap (mapping)
-        //     wotsActiveLeavesUsed (uint256)  <-- this is the one
-        //     pqVerifier (address)
-        //     pendingPqVerifier (address)
-        //     pqVerifierEffectiveTime (uint256)
-        //   But the actual slot numbers depend on OZ inheritance.
-        //   We use vm.load to dump storage and find the right slot.
+        bytes32 ah = keccak256("WOTS029_PROMOTE");
+        Obscura.WotsProof memory p = _proofB(3, ah);
+        vm.recordLogs();
+        vm.prank(userWallet);
+        assertTrue(obscura.verifyPqcWotsSignature(ah, p));
 
-        // To avoid layout dependency, we directly verify the
-        // simpler invariant: after the next tree is registered,
-        // if a verification call somehow finds the active tree
-        // exhausted, the next tree is promoted.  We simulate
-        // this by signing against rootA, exhausting its bitmap
-        // by hand, and then signing against rootB.
-        //
-        // Skip the storage-poke and just confirm that
-        // wotsNextTreeRegistered returns true.  The detailed
-        // promotion test (with the storage poke) is in
-        // testWOTS030_ExhaustedNoNextReverts.
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        bool found;
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].topics[0] == keccak256("WotsTreePromoted(address,bytes32,uint256)")) found = true;
+        }
+        assertTrue(found, "WotsTreePromoted not emitted");
+        assertEq(obscura.wotsActiveMerkleRoot(userWallet), rootB);
+    }
 
-        // Sign one valid signature to confirm the active tree
-        // works pre-promotion.
-        bytes32 actionHash1 = keccak256("ACTION_BEFORE_PROMOTION");
-        bytes32[] memory M1 = WotsPlusTestHelper.encodeMessageBase4(actionHash1);
-        bytes32[] memory sigma1 = WotsPlusTestHelper.sign(keys[0], M1);
-        (, bytes32[] memory proof0) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
-        bool ok1 = obscura.verifyPqcWotsSignature(
-            actionHash1, sigma1, keys[0].pk, keys[0].r, keys[0].k, 0, proof0
-        );
-        assertTrue(ok1);
+    // ----------------------------------------------------------------
+    //  WOTS-030: after promotion the active root is the *distinct*
+    //  tree B root, one leaf is spent, and the queue is empty.
+    // ----------------------------------------------------------------
+    function testWOTS030_AtomicPromotionExhaustsActiveAndUsesNext() public {
+        bytes32 rootA = _rootA();
+        bytes32 rootB = _rootB();
+        vm.startPrank(userWallet);
+        obscura.registerWotsMerkleRoot(rootA, 4);
+        obscura.registerNextWotsMerkleRoot(rootB, 4);
+        vm.stopPrank();
 
+        _exhaustTreeA("WOTS030");
+
+        bytes32 ah = keccak256("WOTS030_AFTER");
+        Obscura.WotsProof memory p = _proofB(1, ah);
+        vm.prank(userWallet);
+        assertTrue(obscura.verifyPqcWotsSignature(ah, p));
+
+        assertEq(obscura.wotsActiveMerkleRoot(userWallet), rootB);
+        assertEq(obscura.wotsActiveLeavesUsed(userWallet), 1);
+        assertEq(obscura.wotsNextMerkleRoot(userWallet), bytes32(0));
+        // A tree-A proof is no longer accepted against the new root.
+        bytes32 ah2 = keccak256("WOTS030_STALE");
+        Obscura.WotsProof memory stale = _proofA(0, ah2);
+        vm.prank(userWallet);
+        vm.expectRevert(PqcWotsPlus.MerkleProofMismatch.selector);
+        obscura.verifyPqcWotsSignature(ah2, stale);
+    }
+
+    // ----------------------------------------------------------------
+    //  WOTS-031: leaf index 0 is spent in tree A yet freely usable in
+    //  tree B — the used-leaf bitmap is per tree, not per index.
+    // ----------------------------------------------------------------
+    function testWOTS031_LeafNotReusedAcrossTransition() public {
+        bytes32 rootA = _rootA();
+        bytes32 rootB = _rootB();
+        vm.startPrank(userWallet);
+        obscura.registerWotsMerkleRoot(rootA, 4);
+        obscura.registerNextWotsMerkleRoot(rootB, 4);
+        vm.stopPrank();
+
+        assertTrue(_signA(0, keccak256("WOTS031_A0")));
+        assertTrue(obscura.wotsLeafUsed(userWallet, 0));
+
+        _exhaustTreeA("WOTS031");
+
+        bytes32 ah = keccak256("WOTS031_B0");
+        Obscura.WotsProof memory p = _proofB(0, ah);
+        vm.prank(userWallet);
+        assertTrue(obscura.verifyPqcWotsSignature(ah, p));
+
+        assertEq(obscura.wotsActiveMerkleRoot(userWallet), rootB);
+        assertTrue(obscura.wotsLeafUsed(userWallet, 0));
+        assertEq(obscura.wotsActiveBitmap(userWallet, 0), 1);
+    }
+
+    // ----------------------------------------------------------------
+    //  WOTS-032: the used-leaf bitmap is reset across the transition.
+    //  Under the epoch-keyed layout the reset is a single storage
+    //  write, so this also demonstrates that promotion cannot be
+    //  priced out of the block gas limit.
+    // ----------------------------------------------------------------
+    function testWOTS032_BitmapResetAcrossTransition() public {
+        bytes32 rootA = _rootA();
+        bytes32 rootB = _rootB();
+        vm.startPrank(userWallet);
+        obscura.registerWotsMerkleRoot(rootA, 4);
+        obscura.registerNextWotsMerkleRoot(rootB, 4);
+        vm.stopPrank();
+
+        _exhaustTreeA("WOTS032");
+        assertEq(obscura.wotsActiveBitmap(userWallet, 0), 0xFFFF);
+        uint32 epochBefore = obscura.wotsActiveEpoch(userWallet);
+
+        bytes32 ah = keccak256("WOTS032_PROMOTE");
+        Obscura.WotsProof memory p = _proofB(5, ah);
+        vm.prank(userWallet);
+        assertTrue(obscura.verifyPqcWotsSignature(ah, p));
+
+        assertEq(obscura.wotsActiveEpoch(userWallet), epochBefore + 1);
+        assertEq(obscura.wotsActiveBitmap(userWallet, 0), uint256(1) << 5);
+    }
+
+    // ----------------------------------------------------------------
+    //  WOTS-033: tree height must be within [4, 20].
+    // ----------------------------------------------------------------
+    function testWOTS033_TreeHeightBounds() public {
+        bytes32 root = keccak256("root");
+        vm.startPrank(userWallet);
+        vm.expectRevert(Obscura.BadTreeHeight.selector);
+        obscura.registerWotsMerkleRoot(root, 3);
+        vm.expectRevert(Obscura.BadTreeHeight.selector);
+        obscura.registerWotsMerkleRoot(root, 21);
+        obscura.registerWotsMerkleRoot(root, 4);
+        assertEq(obscura.wotsActiveTreeHeight(userWallet), 4);
+        assertEq(obscura.wotsActiveTreeLeaves(userWallet), 16);
         vm.stopPrank();
     }
 
     // ----------------------------------------------------------------
-    //  WOTS-030: a user can exhaust the active tree and still sign
-    //  with a different (next) tree, because the next tree is
-    //  promoted atomically.  We use a direct storage poke to
-    //  simulate "active tree exhausted" without actually using
-    //  2^20 leaves.
-    //
-    //  We compute the storage slot of wotsActiveLeavesUsed by
-    //  using forge's `vm.load` to dump the storage layout.
+    //  WOTS-034: a proof whose length differs from the registered
+    //  tree height is rejected outright.  This pins every leaf to a
+    //  single depth and removes any ambiguity about the tree shape.
     // ----------------------------------------------------------------
-    function testWOTS030_AtomicPromotionExhaustsActiveAndUsesNext() public {
-        _ensureKeys();
-        (bytes32 rootA,) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
-        (bytes32 rootB,) = WotsPlusTestHelper.buildTreeAndProof(leaves, 1);
+    function testWOTS034_ProofLengthMustMatchHeight() public {
+        _registerRoot();
+        bytes32 ah = keccak256("WOTS034");
+        Obscura.WotsProof memory p = _proofA(0, ah);
+
+        bytes32[] memory shortProof = new bytes32[](3);
+        for (uint256 i = 0; i < 3; i++) shortProof[i] = p.merkleProof[i];
+        p.merkleProof = shortProof;
 
         vm.prank(userWallet);
-        obscura.registerWotsMerkleRoot(rootA);
-        vm.prank(userWallet);
-        obscura.registerNextWotsMerkleRoot(rootB);
-
-        // Find the storage slot of wotsActiveLeavesUsed[userWallet].
-        // wotsActiveLeavesUsed is a mapping at slot 18 (from
-        // `forge inspect Obscura storage-layout`).  The actual
-        // slot for a specific key is keccak256(abi.encode(key, slot)).
-        bytes32 mappingSlot = keccak256(abi.encode(userWallet, uint256(18)));
-        vm.store(address(obscura), mappingSlot, bytes32(uint256(1 << 20)));
-        assertEq(obscura.wotsActiveLeavesUsed(userWallet), (1 << 20));
-
-        // Now actually perform the test: set wotsActiveLeavesUsed
-        // to 2^20, then verify that the next call promotes the
-        // next tree and allows signing against it.
-        // (The mapping slot was already set above; this is just a
-        // sanity re-check.)
-
-        // Sign a message using rootB (leaf 1) and call verify.
-        // The contract should detect the active tree is exhausted,
-        // promote rootB to active, and verify successfully.
-        bytes32 actionHash = keccak256("ACTION_AFTER_PROMOTION");
-        bytes32[] memory M = WotsPlusTestHelper.encodeMessageBase4(actionHash);
-        bytes32[] memory sigma = WotsPlusTestHelper.sign(keys[1], M);
-        (, bytes32[] memory proof1) = WotsPlusTestHelper.buildTreeAndProof(leaves, 1);
-
-        // Expect the WotsTreePromoted event.  The event signature is
-        // `WotsTreePromoted(address,bytes32,uint256)` -> topic[0] is
-        // the keccak256 of the canonical signature.
-        vm.recordLogs();
-        vm.prank(userWallet);
-        bool ok = obscura.verifyPqcWotsSignature(
-            actionHash, sigma, keys[1].pk, keys[1].r, keys[1].k, 1, proof1
-        );
-        assertTrue(ok);
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        bool foundPromoted = false;
-        for (uint256 i = 0; i < logs.length; i++) {
-            if (logs[i].topics[0] == keccak256("WotsTreePromoted(address,bytes32,uint256)")) {
-                foundPromoted = true;
-                break;
-            }
-        }
-        assertTrue(foundPromoted, "WotsTreePromoted event not emitted");
-
-        // After promotion, the active root is rootB and the used
-        // count is 1 (one leaf used against the new active tree).
-        assertEq(obscura.wotsActiveMerkleRoot(userWallet), rootB);
-        assertEq(obscura.wotsActiveLeavesUsed(userWallet), 1);
-        // The next-tree slot is now empty.
-        assertEq(obscura.wotsNextMerkleRoot(userWallet), bytes32(0));
+        vm.expectRevert(Obscura.BadMerkleProofLength.selector);
+        obscura.verifyPqcWotsSignature(ah, p);
     }
 
     // ----------------------------------------------------------------
-    //  WOTS-031: leaf cannot be reused across the active->next
-    //  transition.  We use the same storage-poke trick to exhaust
-    //  the active tree, then verify that the *new* active tree
-    //  has its own bitmap: a leaf that was "used" in the old
-    //  tree does not carry over to the new tree's bitmap.
+    //  WOTS-035: a leaf index outside the registered tree is rejected
+    //  even though it is inside the 2^20 maximum.
     // ----------------------------------------------------------------
-    function testWOTS031_LeafNotReusedAcrossTransition() public {
-        _ensureKeys();
-        (bytes32 rootA,) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
-        (bytes32 rootB,) = WotsPlusTestHelper.buildTreeAndProof(leaves, 1);
-
+    function testWOTS035_LeafIndexBoundToRegisteredTree() public {
+        _registerRoot();
+        bytes32 ah = keccak256("WOTS035");
+        Obscura.WotsProof memory p = _proofA(0, ah);
+        p.leafIndex = 16;
         vm.prank(userWallet);
-        obscura.registerWotsMerkleRoot(rootA);
-        vm.prank(userWallet);
-        obscura.registerNextWotsMerkleRoot(rootB);
-
-        // Sign leaf 0 against rootA.
-        bytes32 actionHash1 = keccak256("ACTION_ROOT_A_LEAF_0");
-        bytes32[] memory M1 = WotsPlusTestHelper.encodeMessageBase4(actionHash1);
-        bytes32[] memory sigma1 = WotsPlusTestHelper.sign(keys[0], M1);
-        (, bytes32[] memory proof0) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
-        vm.prank(userWallet);
-        bool ok1 = obscura.verifyPqcWotsSignature(
-            actionHash1, sigma1, keys[0].pk, keys[0].r, keys[0].k, 0, proof0
-        );
-        assertTrue(ok1);
-
-        // Confirm leaf 0's bit is set in the active bitmap word 0.
-        assertTrue(obscura.wotsActiveBitmap(userWallet, 0) & 1 != 0);
-
-        // Force the active tree to be marked as fully consumed
-        // by writing 2^20 to the wotsActiveLeavesUsed mapping slot.
-        bytes32 mappingSlot = keccak256(abi.encode(userWallet, uint256(18)));
-        vm.store(address(obscura), mappingSlot, bytes32(uint256(1 << 20)));
-
-        // Now call verify with leaf 0 against rootB.  The
-        // contract will:
-        //   1. Detect active tree exhausted, promote rootB to active.
-        //   2. Clear the old active bitmap.
-        //   3. Verify the leaf is NOT used in the new (rootB) bitmap.
-        //   4. Verify the WOTS+ signature against rootB.
-        //   5. Mark leaf 0 as used in the new active bitmap.
-        // The test confirms the leaf CAN be reused across the
-        // transition (which is correct: the new tree has fresh
-        // leaves).
-        bytes32 actionHash2 = keccak256("ACTION_ROOT_B_LEAF_0");
-        bytes32[] memory M2 = WotsPlusTestHelper.encodeMessageBase4(actionHash2);
-        bytes32[] memory sigma2 = WotsPlusTestHelper.sign(keys[0], M2);
-        vm.prank(userWallet);
-        bool ok2 = obscura.verifyPqcWotsSignature(
-            actionHash2, sigma2, keys[0].pk, keys[0].r, keys[0].k, 0, proof0
-        );
-        assertTrue(ok2);
-
-        // The new active tree is rootB and leaf 0 is now used in
-        // rootB's bitmap.
-        assertEq(obscura.wotsActiveMerkleRoot(userWallet), rootB);
-        assertTrue(obscura.wotsActiveBitmap(userWallet, 0) & 1 != 0);
+        vm.expectRevert(PqcWotsPlus.LeafIndexOutOfRange.selector);
+        obscura.verifyPqcWotsSignature(ah, p);
     }
 
     // ----------------------------------------------------------------
-    //  WOTS-032: a leaf used in the old active tree does NOT
-    //  carry over to the new active tree's bitmap (i.e. the
-    //  bitmap is reset across the transition).  This is
-    //  implicit in WOTS-031 but made explicit here.
+    //  WOTS-036: re-registration is O(1).  The previous design cleared
+    //  one storage word per 256 used leaves, which for a 2^20 tree was
+    //  4,096 sequential SSTOREs — beyond any realistic gas budget and
+    //  a permanent lock-out for a heavy user.  Rotation must cost the
+    //  same whether the outgoing tree was untouched or fully spent.
     // ----------------------------------------------------------------
-    function testWOTS032_BitmapResetAcrossTransition() public {
-        _ensureKeys();
-        (bytes32 rootA,) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
-        (bytes32 rootB,) = WotsPlusTestHelper.buildTreeAndProof(leaves, 1);
-
+    function testWOTS036_RotationCostIsConstant() public {
+        bytes32 rootA = _rootA();
+        bytes32 rootB = _rootB(); // built up-front so keygen is outside the measured window
         vm.prank(userWallet);
-        obscura.registerWotsMerkleRoot(rootA);
-        vm.prank(userWallet);
-        obscura.registerNextWotsMerkleRoot(rootB);
+        obscura.registerWotsMerkleRoot(rootA, 4);
+        _exhaustTreeA("WOTS036");
 
-        // Sign a few leaves against rootA.
-        for (uint256 i = 0; i < 5; i++) {
-            bytes32 ah = keccak256(abi.encode("PRE_PROMOTION", i));
-            bytes32[] memory M = WotsPlusTestHelper.encodeMessageBase4(ah);
-            bytes32[] memory sigma = WotsPlusTestHelper.sign(keys[i], M);
-            (, bytes32[] memory proof) = WotsPlusTestHelper.buildTreeAndProof(leaves, i);
-            vm.prank(userWallet);
-            bool ok = obscura.verifyPqcWotsSignature(
-                ah, sigma, keys[i].pk, keys[i].r, keys[i].k, i, proof
-            );
-            assertTrue(ok);
+        uint256 before = gasleft();
+        vm.prank(userWallet);
+        obscura.registerWotsMerkleRoot(rootB, 4);
+        uint256 spentAfterFullTree = before - gasleft();
+
+        address fresh = address(0xF00D);
+        vm.prank(fresh);
+        obscura.registerWotsMerkleRoot(rootA, 4);
+        before = gasleft();
+        vm.prank(fresh);
+        obscura.registerWotsMerkleRoot(rootB, 4);
+        uint256 spentAfterEmptyTree = before - gasleft();
+
+        emit log_named_uint("rotate after 16 used leaves", spentAfterFullTree);
+        emit log_named_uint("rotate after 0 used leaves", spentAfterEmptyTree);
+        // The claim is that rotation is O(1): the only difference is a
+        // handful of nonzero->zero slot writes for the outgoing tree's
+        // counters, never anything proportional to leaves consumed.
+        assertLt(spentAfterFullTree, 100_000);
+        assertLt(spentAfterEmptyTree, 100_000);
+        assertLt(spentAfterFullTree - spentAfterEmptyTree, 15_000);
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  PQC guard: the WOTS+ signature as a *mandatory* spending condition.
+// ---------------------------------------------------------------------------
+
+contract PqcGuardTest is Test {
+    Obscura public obscura;
+    MockDAI public dai;
+
+    WotsPlusTestHelper.WotsKey[] private keys;
+    bytes32[] private leaves;
+    bytes32 private root;
+
+    address internal constant RECIPIENT_ADDR = 0xBe53702c6f57aF155410f883f38f92414d39E3d5;
+    uint256 internal userPriv = 0xA11CE;
+    address internal userWallet;
+    address internal bob = address(0xB0B);
+
+    function setUp() public {
+        dai = new MockDAI();
+        vm.etch(0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1, address(dai).code);
+        dai = MockDAI(0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1);
+        userWallet = vm.addr(userPriv);
+        obscura = new Obscura(address(0));
+
+        keys = new WotsPlusTestHelper.WotsKey[](16);
+        leaves = new bytes32[](16);
+        for (uint256 i = 0; i < 16; i++) {
+            keys[i] = WotsPlusTestHelper.keygen(uint256(keccak256(abi.encodePacked("guard", i))));
+            leaves[i] = WotsPlusTestHelper.leafCommitment(keys[i].r, keys[i].k, keys[i].pk);
         }
+        (root,) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
 
-        // Confirm the old active bitmap has bits set.
-        uint256 oldBitmap = obscura.wotsActiveBitmap(userWallet, 0);
-        assertTrue(oldBitmap & 0x1F != 0);  // bottom 5 bits set
+        vm.prank(RECIPIENT_ADDR);
+        obscura.transfer(userWallet, 1_000_000 ether);
 
-        // Find the slot of wotsActiveLeavesUsed and force it to 2^20.
-        // (Mapping slot for wotsActiveLeavesUsed is 18.)
-        bytes32 mappingSlot = keccak256(abi.encode(userWallet, uint256(18)));
-        vm.store(address(obscura), mappingSlot, bytes32(uint256(1 << 20)));
+        vm.prank(userWallet);
+        obscura.registerWotsMerkleRoot(root, 4);
+    }
 
-        // Trigger promotion by signing one leaf of rootB.
-        bytes32 ah = keccak256("POST_PROMOTION");
+    function _proof(uint256 i, bytes32 ah) internal view returns (Obscura.WotsProof memory p) {
         bytes32[] memory M = WotsPlusTestHelper.encodeMessageBase4(ah);
-        bytes32[] memory sigma = WotsPlusTestHelper.sign(keys[5], M);
-        (, bytes32[] memory proof) = WotsPlusTestHelper.buildTreeAndProof(leaves, 5);
-        vm.prank(userWallet);
-        bool ok = obscura.verifyPqcWotsSignature(
-            ah, sigma, keys[5].pk, keys[5].r, keys[5].k, 5, proof
-        );
-        assertTrue(ok);
+        p.sigma = WotsPlusTestHelper.sign(keys[i], M);
+        (, p.merkleProof) = WotsPlusTestHelper.buildTreeAndProof(leaves, i);
+        p.pk = keys[i].pk;
+        p.r = keys[i].r;
+        p.k = keys[i].k;
+        p.leafIndex = i;
+    }
 
-        // The new active tree is rootB.  The old active bitmap
-        // (word 0) should have been cleared except for the bit
-        // set by THIS verification (leaf 5).
-        uint256 newBitmap = obscura.wotsActiveBitmap(userWallet, 0);
-        assertTrue(newBitmap & (uint256(1) << 5) != 0);  // leaf 5 is used
-        assertEq(newBitmap, uint256(1) << 5);  // only leaf 5
+    function _enable() internal {
+        vm.prank(userWallet);
+        obscura.enablePqcGuard();
+    }
+
+    // ---- GUARD-001 --------------------------------------------------
+    function testGUARD001_EnableRequiresActiveTree() public {
+        vm.prank(bob);
+        vm.expectRevert(Obscura.NoActiveTree.selector);
+        obscura.enablePqcGuard();
+
+        _enable();
+        assertTrue(obscura.pqcGuardEnabled(userWallet));
+
+        vm.prank(userWallet);
+        vm.expectRevert(Obscura.PqcGuardAlreadyEnabled.selector);
+        obscura.enablePqcGuard();
+    }
+
+    // ---- GUARD-002: classical transfer is dead once the guard is on -
+    function testGUARD002_PlainTransferBlocked() public {
+        _enable();
+        vm.prank(userWallet);
+        vm.expectRevert(Obscura.PqcGuardActive.selector);
+        obscura.transfer(bob, 1 ether);
+    }
+
+    // ---- GUARD-003: the PQC path works ------------------------------
+    function testGUARD003_PqcTransferSucceeds() public {
+        _enable();
+        bytes32 ah = obscura.transferActionHash(userWallet, bob, 1 ether);
+        Obscura.WotsProof memory p = _proof(0, ah);
+
+        vm.prank(userWallet);
+        assertTrue(obscura.pqcTransfer(bob, 1 ether, p));
+        assertEq(obscura.balanceOf(bob), 1 ether);
+        assertTrue(obscura.wotsLeafUsed(userWallet, 0));
+    }
+
+    // ---- GUARD-004: the signature is bound to the exact amount ------
+    function testGUARD004_AmountIsBound() public {
+        _enable();
+        bytes32 ah = obscura.transferActionHash(userWallet, bob, 1 ether);
+        Obscura.WotsProof memory p = _proof(0, ah);
+
+        vm.prank(userWallet);
+        vm.expectRevert(PqcWotsPlus.WotsChainMismatch.selector);
+        obscura.pqcTransfer(bob, 2 ether, p);
+    }
+
+    // ---- GUARD-005: the signature is bound to the recipient ---------
+    function testGUARD005_RecipientIsBound() public {
+        _enable();
+        bytes32 ah = obscura.transferActionHash(userWallet, bob, 1 ether);
+        Obscura.WotsProof memory p = _proof(0, ah);
+
+        vm.prank(userWallet);
+        vm.expectRevert(PqcWotsPlus.WotsChainMismatch.selector);
+        obscura.pqcTransfer(address(0xDEAD), 1 ether, p);
+    }
+
+    // ---- GUARD-006: a mempool observer cannot reuse the signature ---
+    function testGUARD006_SignatureBoundToSender() public {
+        _enable();
+        bytes32 ah = obscura.transferActionHash(userWallet, bob, 1 ether);
+        Obscura.WotsProof memory p = _proof(0, ah);
+
+        // Bob registers the very same tree and replays the observed
+        // proof.  The digest commits to the sender, so it fails.
+        vm.prank(bob);
+        obscura.registerWotsMerkleRoot(root, 4);
+        vm.prank(bob);
+        vm.expectRevert(PqcWotsPlus.WotsChainMismatch.selector);
+        obscura.pqcTransfer(address(0xDEAD), 1 ether, p);
+    }
+
+    // ---- GUARD-007: a proof cannot be replayed ----------------------
+    function testGUARD007_ProofCannotBeReplayed() public {
+        _enable();
+        bytes32 ah = obscura.transferActionHash(userWallet, bob, 1 ether);
+        Obscura.WotsProof memory p = _proof(0, ah);
+        vm.prank(userWallet);
+        obscura.pqcTransfer(bob, 1 ether, p);
+
+        vm.prank(userWallet);
+        vm.expectRevert(PqcWotsPlus.LeafAlreadyUsed.selector);
+        obscura.pqcTransfer(bob, 1 ether, p);
+    }
+
+    // ---- GUARD-008: transferFrom and ERC-1363 are blocked too ------
+    function testGUARD008_TransferFromAndErc1363Blocked() public {
+        vm.prank(userWallet);
+        obscura.approve(bob, 100 ether);
+        _enable();
+
+        vm.prank(bob);
+        vm.expectRevert(Obscura.PqcGuardActive.selector);
+        obscura.transferFrom(userWallet, bob, 1 ether);
+
+        vm.prank(userWallet);
+        vm.expectRevert(Obscura.PqcGuardActive.selector);
+        obscura.transferAndCall(bob, 1 ether);
+
+        vm.prank(userWallet);
+        vm.expectRevert(Obscura.PqcGuardActive.selector);
+        obscura.burn(1 ether);
+    }
+
+    // ---- GUARD-009: curve exit is blocked; pqcExitToDAI works ------
+    function testGUARD009_ExitRequiresPqc() public {
+        // Fund the reserve so the exit is payable.
+        dai.mint(address(obscura), 100_000_000 ether);
+        _enable();
+
+        vm.prank(userWallet);
+        vm.expectRevert(Obscura.PqcGuardActive.selector);
+        obscura.exitToDAI(1 ether);
+
+        bytes32 ah = obscura.exitActionHash(userWallet, 1 ether, 0);
+        Obscura.WotsProof memory p = _proof(1, ah);
+        uint256 daiBefore = dai.balanceOf(userWallet);
+        vm.prank(userWallet);
+        obscura.pqcExitToDAI(1 ether, 0, p);
+
+        assertGt(dai.balanceOf(userWallet), daiBefore);
+        assertEq(obscura.totalExited(), 1 ether);
+        assertEq(obscura.exitCount(), 1);
+    }
+
+    // ---- GUARD-010: only a PQC signature can lift the guard --------
+    function testGUARD010_DisableRequiresPqc() public {
+        _enable();
+        bytes32 ah = obscura.disableGuardActionHash(userWallet);
+        Obscura.WotsProof memory p = _proof(2, ah);
+
+        vm.prank(userWallet);
+        obscura.disablePqcGuard(p);
+        assertFalse(obscura.pqcGuardEnabled(userWallet));
+
+        vm.prank(userWallet);
+        assertTrue(obscura.transfer(bob, 1 ether));
+    }
+
+    // ---- GUARD-011: the tree cannot be swapped out classically -----
+    function testGUARD011_TreeRotationRequiresPqc() public {
+        _enable();
+        vm.prank(userWallet);
+        vm.expectRevert(Obscura.PqcGuardActive.selector);
+        obscura.registerWotsMerkleRoot(keccak256("attacker_root"), 4);
+
+        vm.prank(userWallet);
+        vm.expectRevert(Obscura.PqcGuardActive.selector);
+        obscura.registerNextWotsMerkleRoot(keccak256("attacker_next"), 4);
+
+        bytes32 newRoot = keccak256("legit_new_root");
+        bytes32 ah = obscura.rotateTreeActionHash(userWallet, newRoot, 4);
+        Obscura.WotsProof memory p = _proof(3, ah);
+        vm.prank(userWallet);
+        obscura.pqcRotateWotsMerkleRoot(newRoot, 4, p);
+        assertEq(obscura.wotsActiveMerkleRoot(userWallet), newRoot);
+        assertTrue(obscura.pqcGuardEnabled(userWallet));
+    }
+
+    // ---- GUARD-012: the authorisation never outlives its call ------
+    function testGUARD012_AuthorisationIsSingleUse() public {
+        _enable();
+        bytes32 ah = obscura.transferActionHash(userWallet, bob, 1 ether);
+        Obscura.WotsProof memory p = _proof(0, ah);
+        vm.prank(userWallet);
+        obscura.pqcTransfer(bob, 1 ether, p);
+
+        // No standing authorisation is left behind for a later call.
+        vm.prank(userWallet);
+        vm.expectRevert(Obscura.PqcGuardActive.selector);
+        obscura.transfer(bob, 1 ether);
+    }
+
+    // ---- GUARD-013: pqcApprove ------------------------------------
+    function testGUARD013_PqcApprove() public {
+        _enable();
+        bytes32 ah = obscura.approveActionHash(userWallet, bob, 50 ether);
+        Obscura.WotsProof memory p = _proof(4, ah);
+        vm.prank(userWallet);
+        assertTrue(obscura.pqcApprove(bob, 50 ether, p));
+        assertEq(obscura.allowance(userWallet, bob), 50 ether);
+    }
+
+    // ---- GUARD-014: an unguarded account is entirely unaffected ----
+    function testGUARD014_UnguardedAccountUnaffected() public {
+        vm.prank(RECIPIENT_ADDR);
+        assertTrue(obscura.transfer(bob, 5 ether));
+        assertEq(obscura.balanceOf(bob), 5 ether);
+        assertFalse(obscura.pqcGuardEnabled(RECIPIENT_ADDR));
+    }
+
+    // ---- GUARD-015: receiving tokens is never blocked --------------
+    function testGUARD015_GuardedAccountCanStillReceive() public {
+        _enable();
+        vm.prank(RECIPIENT_ADDR);
+        obscura.transfer(userWallet, 7 ether);
+        assertEq(obscura.balanceOf(userWallet), 1_000_007 ether);
     }
 }

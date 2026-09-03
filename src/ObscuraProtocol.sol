@@ -2,9 +2,14 @@
 pragma solidity ^0.8.20;
 
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {ERC20Burnable} from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Burnable.sol";
 import {ERC20Capped} from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Capped.sol";
 import {ERC20Permit} from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Permit.sol";
+import {ERC20Votes} from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Votes.sol";
+import {Nonces} from "@openzeppelin/contracts/utils/Nonces.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+import {IERC20Permit} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Permit.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
@@ -12,350 +17,347 @@ import {IERC1363} from "@openzeppelin/contracts/interfaces/IERC1363.sol";
 import {IERC1363Receiver} from "@openzeppelin/contracts/interfaces/IERC1363Receiver.sol";
 import {IERC1363Spender} from "@openzeppelin/contracts/interfaces/IERC1363Spender.sol";
 import {IERC165} from "@openzeppelin/contracts/interfaces/IERC165.sol";
+import {IVotes} from "@openzeppelin/contracts/governance/utils/IVotes.sol";
 import {ERC165} from "@openzeppelin/contracts/utils/introspection/ERC165.sol";
 import {PqcWotsPlus} from "./PqcWotsPlus.sol";
 
 /**
- * @title Obscura Protocol
- * @notice Immutable ERC-20 token with a precise linear bonding curve,
- *         permissionless buy / exit (sell-to-burn) mechanics, EIP-2612
- *         permit, EIP-1363 transferAndCall / approveAndCall for
- *         single-transaction DAO vault deposits, and a hybrid
- *         post-quantum (CRYSTALS-Dilithium / Ed25519) public-key
- *         commitment combined with a *dual* classical-sec256k1
- *         signature scheme.
+ * @title  Obscura Protocol (OBS) — Arbitrum One
+ * @notice Immutable, admin-less ERC-20 with:
  *
- *         The contract is the custodian of the DAI reserve.  Buys
- *         deposit DAI into the contract, exits pay DAI out of the
- *         contract.  There is no admin, no upgrade hook, no mint
- *         authority.  MAX_SUPPLY (1T OBS) and INITIAL_MINT (100B OBS)
- *         are immutable compile-time constants.
+ *         * OpenZeppelin v5 `ERC20` / `ERC20Capped` / `ERC20Burnable` /
+ *           `ERC20Permit` (EIP-2612) / `ERC20Votes` (ERC-5805 + ERC-6372)
+ *           — the complete token surface a future DAO vault needs:
+ *           `transfer`, `transferFrom`, `approve`, `allowance`,
+ *           `permit`, `burn`, `burnFrom`, `delegate`, `getPastVotes`,
+ *           and EIP-1363 `transferAndCall` / `approveAndCall` for
+ *           single-transaction vault deposits.
+ *         * A precise linear bonding curve denominated in Arbitrum One
+ *           DAI, with explicit slippage bounds on both legs.
+ *         * A **real, native, on-chain post-quantum signature scheme**
+ *           (WOTS+ over keccak256, Merkle-anchored) that can be turned
+ *           into a *mandatory* authorisation for every debit from an
+ *           account — the `PQC guard`.
+ *         * A hybrid (dual classical secp256k1) attestation path for
+ *           integrations that prefer an off-chain PQ oracle.
  *
- *  --------------------------------------------------------------------
- *  Hybrid PQC architecture
- *  --------------------------------------------------------------------
- *  The on-chain "hybrid" authorization requires *two* independent
- *  classical secp256k1 signatures on the same EIP-712 typed-data
- *  digest:
- *    (1) the user's signature, recovered from `userSignature` to
- *        `signer`; and
- *    (2) the *PQ-verifier role's* attestation signature, recovered
- *        to the registered `pqVerifier` address.
- *  Both must be valid for the call to succeed.  An attacker who
- *  breaks secp256k1 must compromise *two* independent private keys
- *  (the user's and the PQ-verifier's), not one.  This is a real
- *  cryptographic diversification over the previous single-sig design
- *  and is verifiable in the on-chain code: the `_recoverSecp256k1`
- *  internal function does the ecrecover with the standard
- *  half-order `s`-malleability check, and both recoveries are
- *  checked on every `verifyHybridSignature` call.
+ *         MAX_SUPPLY (1 T OBS), INITIAL_MINT (100 B OBS) and RECIPIENT
+ *         are immutable compile-time constants. There is no owner, no
+ *         admin, no mint authority, no upgrade hook, no pause.
  *
- *  The PQ-verifier role is a registered address whose key is held
- *  off-chain by an entity that operates a PQ-attestation service.
- *  In production, the off-chain service is expected to:
- *    (a) verify the user's Dilithium / Ed25519 signatures on the
- *        EIP-712 typed-data digest;
- *    (b) check the action's `actionHash` against an allow-list or
- *        a vault-specific policy;
- *    (c) sign the same EIP-712 typed-data digest with the
- *        PQ-verifier's classical secp256k1 key; and
- *    (d) include the classical attestation alongside the user's
- *        classical signature in the on-chain call.
- *  The on-chain contract enforces that the registered
- *  `pqVerifier` is the recovery address of `verifierSignature`.
+ *  ====================================================================
+ *  1.  Post-quantum security model  (WHAT IS ACTUALLY ON CHAIN)
+ *  ====================================================================
  *
- *  The PQ-verifier role is *time-locked* and *governance-controlled*:
- *  rotating the role requires a 7-day delay between the scheduled
- *  change and its acceptance.  During the delay, the pending
- *  rotation can be cancelled by the current `pqVerifier`.  This is
- *  the documented trust root for the "off-chain PQ verifier"
- *  pattern.  See `setPqVerifier` and `acceptPqVerifier` NatSpec.
+ *  Two independent mechanisms are implemented. They are deliberately
+ *  described separately because they have *very* different trust
+ *  assumptions.
  *
- *  What this on-chain code does:
- *    * Verifies the user's classical secp256k1 signature.
- *    * Verifies the registered PQ-verifier's classical secp256k1
- *      attestation signature.
- *    * Both signatures are on the same EIP-712 typed-data digest
- *      (which binds the user, the registered PQ commitment, the
- *      action, and the per-account replay nonce).
- *    * Consumes a per-account replay nonce.
- *  What this on-chain code does NOT do:
- *    * It does NOT verify a Dilithium / ML-DSA signature on-chain.
- *    * It does NOT verify an Ed25519 signature on-chain.
- *  These checks are the off-chain PQ-verifier service's
- *  responsibility.  A real post-quantum deployment requires
- *  integrating either an L1 precompile (EIP-8051, draft as of this
- *  audit) or a ZK-coprocessor (SP1/STARK over PQ verification,
- *  e.g. the vjb/quantum-safe-cre pattern).  See AUDIT_REPORT.md
- *  for the full threat model.
+ *  ---- 1a. PQC-WOTS+  (native, on-chain, no trusted third party) ----
  *
- *  --------------------------------------------------------------------
- *  Security inheritance
- *  --------------------------------------------------------------------
- *  All OZ v5 inheritance is intentional and uses the standard
- *  EIP-712 / EIP-2612 / ERC20Capped / ReentrancyGuard / SafeERC20
- *  primitives.  The C3-linearization diamond between
- *  `ERC20Capped._update` and the base `ERC20._update` brought in
- *  via `ERC20Permit` (which itself extends `ERC20`) is resolved by
- *  an explicit `override(ERC20Capped, ERC20)` with a trivial
- *  `super._update` forward.  The override is provably safe: the
- *  cap check in `ERC20Capped._update` is always reached on every
- *  mint, because the C3 linearization puts `ERC20Capped` directly
- *  after `Obscura` and the `super` call from `Obscura._update`
- *  resolves to `ERC20Capped._update`.  See AUDIT_REPORT.md for
- *  the line-by-line proof and the targeted negative tests.
+ *  `PqcWotsPlus` verifies a Winternitz One-Time Signature Plus
+ *  (w = 4, 32-byte message, l = 133 chains) entirely inside the EVM
+ *  using keccak256 hash chains, plus a Merkle inclusion proof against
+ *  a root the account registered itself. Nothing in this path touches
+ *  secp256k1, `ecrecover`, or any registered third-party signer. Its
+ *  security rests only on the collision / preimage resistance of
+ *  keccak256, which Grover's algorithm reduces to ~2^128 work — i.e.
+ *  it is post-quantum secure at the 128-bit level.
+ *
+ *  `enablePqcGuard()` makes that signature **mandatory**: once the
+ *  guard is on, `_update` rejects *every* debit from the account
+ *  (transfer, transferFrom, ERC-1363 transferAndCall, burn, and the
+ *  bonding-curve exit) unless a WOTS+ signature over the exact
+ *  (action, sender, recipient, amount, nonce) tuple was verified in
+ *  the same call. Stealing the account's secp256k1 key — including
+ *  by a cryptographically-relevant quantum computer — is then not
+ *  sufficient to move the tokens. Disabling the guard, rotating the
+ *  Merkle root, and managing the pre-registered `next` tree are
+ *  themselves PQC-authorised while the guard is on, so there is no
+ *  classical-only escape hatch.
+ *
+ *  WARNING: the guard is irreversible without the WOTS+ secret keys.
+ *  An account that enables it and then loses its WOTS+ key material
+ *  can never move its tokens again. See `enablePqcGuard`.
+ *
+ *  ---- 1b. Hybrid dual-secp256k1 attestation (trusted role) ---------
+ *
+ *  `verifyHybridSignature` requires *two* independent secp256k1
+ *  signatures over the same EIP-712 digest: the user's, and the
+ *  registered `pqVerifier` role's attestation. The role is expected
+ *  to check a Dilithium/ML-DSA + Ed25519 signature off chain before
+ *  attesting. This is NOT post-quantum on its own — it is a
+ *  key-diversification measure and an integration hook, and it is
+ *  documented as such. Integrators who need real on-chain PQ
+ *  security must use 1a, not 1b.
+ *
+ *  ====================================================================
+ *  2.  Reserve / solvency disclosure  (READ BEFORE INTEGRATING)
+ *  ====================================================================
+ *
+ *  The 100 B INITIAL_MINT is created at construction with **zero DAI
+ *  backing**. The bonding curve prices exits against `totalSupply()`,
+ *  so the notional DAI claim of the full supply
+ *  (`curveLiabilities()`) exceeds the actual reserve (`daiReserve()`)
+ *  by the whole un-backed allocation. `exitToDAI` is therefore
+ *  first-come-first-served against the reserve and reverts with
+ *  `InsufficientReserve` once the reserve is drained. This is an
+ *  intentional tokenomic choice of the deployer, not a bug, but it
+ *  is a material risk to buyers and is surfaced on chain via
+ *  `reserveBackingRatioBps()` so any UI or vault can display it.
  */
 contract Obscura is
     ERC20Capped,
+    ERC20Burnable,
     ERC20Permit,
+    ERC20Votes,
     ReentrancyGuard,
+    ERC165,
     IERC1363,
     IERC1363Receiver,
-    IERC1363Spender,
-    ERC165
+    IERC1363Spender
 {
     using SafeERC20 for IERC20;
     using ECDSA for bytes32;
 
-    // -----------------------------------------------------------------
-    //  Tokenomics & Supply Constants
-    // -----------------------------------------------------------------
+    // =================================================================
+    //  Tokenomics & supply constants
+    // =================================================================
 
-    /// @notice Maximum supply: 1,000,000,000,000 OBS (1 Trillion), 18 decimals.
+    /// @notice Maximum supply: 1,000,000,000,000 OBS (1 trillion), 18 decimals.
     uint256 public constant MAX_SUPPLY = 1_000_000_000_000 * 1e18;
-    /// @notice Initial allocation minted to `RECIPIENT` at deployment.
+
+    /// @notice Initial allocation minted to `RECIPIENT` at deployment:
+    ///         100,000,000,000 OBS (100 billion).
     uint256 public constant INITIAL_MINT = 100_000_000_000 * 1e18;
 
     /// @notice Designated recipient of the initial mint.
     address public constant RECIPIENT = 0xBe53702c6f57aF155410f883f38f92414d39E3d5;
-    /// @notice Arbitrum One DAI (legacy, 18 decimals, non-fee-on-transfer).
+
+    /// @notice Arbitrum One DAI (18 decimals, no fee-on-transfer, no rebase).
     address public constant ARBITRUM_DAI = 0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1;
 
-    // -----------------------------------------------------------------
-    //  Linear Bonding Curve Parameters
+    // =================================================================
+    //  Linear bonding curve
     //
-    //  Price per raw OBS-wei at supply s (in DAI-wei per OBS-wei):
+    //  Price of one raw OBS-wei at supply s, in DAI-wei:
     //      P(s) = BASE_PRICE + (s * SLOPE) / 1e18
     //
-    //  The buy / sell cost is the exact trapezoidal integral of P over
-    //  the purchased / sold supply interval.  For a linear function
-    //  the trapezoid is exactly equal to the analytical integral
-    //  (a * BASE_PRICE + a * SLOPE / 1e18 * (s + a / 2)).
-    // -----------------------------------------------------------------
+    //  Cost of minting `a` OBS-wei starting from supply `s` is the
+    //  exact integral of P over [s, s + a]; because P is affine the
+    //  trapezoid ((P(s) + P(s+a)) / 2) * a is exactly that integral.
+    //  The same expression evaluated over [s - a, s] is the exit
+    //  return, so a buy immediately followed by an exit of the same
+    //  size is value-neutral (no round-trip arbitrage, no spread).
+    //
+    //  With BASE_PRICE = 1e12 and SLOPE = 1e6 the price of 1 whole OBS
+    //  runs from 0.000001 DAI at zero supply, through 0.1 DAI at the
+    //  100 B initial supply, to 1.0 DAI at the 1 T cap.
+    // =================================================================
 
     uint256 public constant BASE_PRICE = 1e12;
     uint256 public constant SLOPE = 1e6;
 
-    // -----------------------------------------------------------------
-    //  Burn / Mint accounting
-    // -----------------------------------------------------------------
+    // =================================================================
+    //  Supply / burn ("exit") accounting — UI counters
+    //
+    //  `totalMinted` and `totalBurned` are maintained inside `_update`,
+    //  so they are correct for *every* mint and burn path that exists
+    //  now or could be added later (curve buys, curve exits,
+    //  `ERC20Burnable.burn`, `burnFrom`), and can never double-count
+    //  or drift from `totalSupply()`. The invariant
+    //      totalMinted - totalBurned == totalSupply()
+    //  holds unconditionally.
+    // =================================================================
 
+    /// @notice Every OBS-wei ever minted, including the initial mint.
     uint256 public totalMinted;
+
+    /// @notice Every OBS-wei ever burned, by any path.
     uint256 public totalBurned;
 
-    // -----------------------------------------------------------------
-    //  Hybrid PQC Public Key Registry
-    //
-    //  Each account registers a 32-byte "hybrid public key hash"
-    //  intended to commit to (Dilithium_PK || Ed25519_PK).  The
-    //  commitment is part of the EIP-712 typed-data digest that
-    //  the user signs with their classical secp256k1 key, and it
-    //  is bound to the same digest that the registered PQ-verifier
-    //  role attests to with its own classical secp256k1 key.
-    // -----------------------------------------------------------------
+    /// @notice OBS-wei burned specifically through the bonding-curve
+    ///         exit (`exitToDAI` / `pqcExitToDAI`). Always <= totalBurned.
+    uint256 public totalExited;
+
+    /// @notice Number of successful bonding-curve exit calls.
+    uint256 public exitCount;
+
+    /// @notice Cumulative DAI-wei paid out through the exit path.
+    uint256 public totalDaiPaidOut;
+
+    /// @notice Cumulative DAI-wei taken in through the buy path.
+    uint256 public totalDaiCollected;
+
+    /// @notice Per-account exit totals, for account-level UI panels.
+    mapping(address => uint256) public exitedOf;
+    mapping(address => uint256) public exitCountOf;
+
+    // =================================================================
+    //  PQC-WOTS+ registry (the real on-chain post-quantum path)
+    // =================================================================
+
+    /// @notice Smallest tree an account may register: 2^4 = 16 leaves.
+    uint8 public constant WOTS_MIN_TREE_HEIGHT = 4;
+
+    /// @notice Largest tree the verifier accepts: 2^20 = 1,048,576 leaves.
+    uint8 public constant WOTS_MAX_TREE_HEIGHT = 20;
+
+    /// @notice Legacy alias for the maximum tree height / leaf count.
+    uint256 public constant WOTS_TREE_HEIGHT = 20;
+    uint256 public constant WOTS_TREE_LEAVES = (1 << 20);
+    uint256 public constant WOTS_TREE_LEAVES_MIN = (1 << 4);
+
+    /// @notice Remaining-leaf count below which
+    ///         `wotsTreeApproachingExhaustion` flips to true and the
+    ///         `WotsTreeApproachingExhaustion` event fires once. For
+    ///         trees smaller than 4x this value the threshold is
+    ///         scaled down to one quarter of the tree so that small
+    ///         trees do not signal exhaustion from their first use.
+    uint256 public constant WOTS_NEAR_EXHAUSTION_THRESHOLD = 256;
+
+    /**
+     * @dev  Active WOTS+ tree for an account.
+     *
+     *       `epoch` is the key innovation over a naive design: used-leaf
+     *       bitmaps are stored under (account, epoch, word), so
+     *       registering a new root or promoting the pre-registered
+     *       `next` tree is a single increment. The previous design
+     *       cleared up to 4,096 storage words in a loop, which for a
+     *       2^20 tree exceeded any realistic gas budget and would have
+     *       permanently bricked the PQC path for a heavy user.
+     */
+    struct WotsTree {
+        bytes32 root;
+        uint8 height;
+        uint32 epoch;
+        uint256 leavesUsed;
+        bool exhaustionWarned;
+    }
+
+    mapping(address => WotsTree) private _activeTree;
+
+    /// @dev account => epoch => word index => 256-bit used-leaf bitmap.
+    mapping(address => mapping(uint256 => mapping(uint256 => uint256))) private _wotsBitmap;
+
+    /// @dev Pre-registered "next" tree, promoted atomically when the
+    ///      active tree's last leaf is consumed.
+    mapping(address => bytes32) public wotsNextMerkleRoot;
+    mapping(address => uint8) public wotsNextTreeHeight;
+
+    /// @notice Monotonic per-account counter mixed into every PQC
+    ///         action hash. Leaf-reuse already prevents replay; the
+    ///         nonce additionally guarantees that two structurally
+    ///         identical actions never share a digest.
+    mapping(address => uint256) public wotsNonces;
+
+    /// @notice When true, every debit from the account requires a
+    ///         WOTS+ authorisation verified in the same call.
+    mapping(address => bool) public pqcGuardEnabled;
+
+    /**
+     * @dev One-shot authorisation slot, written immediately before the
+     *      guarded `_transfer` / `_burn` and consumed by `_update`.
+     *      It never survives a transaction: `_update` clears it on
+     *      consumption and every entry point clears it again on the
+     *      way out, so a partially-executed call cannot leave a
+     *      standing authorisation behind.
+     */
+    struct PqcAuth {
+        bool armed;
+        address from;
+        address to;
+        uint256 value;
+    }
+
+    PqcAuth private _pqcAuth;
+
+    // ---- PQC action domain tags -------------------------------------
+    bytes32 public constant PQC_ACTION_TRANSFER = keccak256("OBS_PQC_TRANSFER_V1");
+    bytes32 public constant PQC_ACTION_EXIT = keccak256("OBS_PQC_EXIT_V1");
+    bytes32 public constant PQC_ACTION_APPROVE = keccak256("OBS_PQC_APPROVE_V1");
+    bytes32 public constant PQC_ACTION_DISABLE_GUARD = keccak256("OBS_PQC_DISABLE_GUARD_V1");
+    bytes32 public constant PQC_ACTION_ROTATE_TREE = keccak256("OBS_PQC_ROTATE_TREE_V1");
+    bytes32 public constant PQC_ACTION_REGISTER_NEXT = keccak256("OBS_PQC_REGISTER_NEXT_V1");
+    bytes32 public constant PQC_ACTION_CLEAR_NEXT = keccak256("OBS_PQC_CLEAR_NEXT_V1");
+
+    /**
+     * @notice A complete WOTS+ authorisation. Passed as a calldata
+     *         struct so that the guarded entry points stay within the
+     *         EVM's stack limits and so that integrators have one
+     *         stable ABI type to build against.
+     * @param sigma       133 signature chain elements.
+     * @param pk          133 public-key chain elements.
+     * @param r           3 chaining bitmasks.
+     * @param k           WOTS+ key id, bound into the leaf commitment.
+     * @param leafIndex   Index of the one-time key inside the tree.
+     * @param merkleProof Sibling path, bottom-up. Its length MUST equal
+     *                    the registered tree height.
+     */
+    struct WotsProof {
+        bytes32[] sigma;
+        bytes32[] pk;
+        bytes32[] r;
+        uint256 k;
+        uint256 leafIndex;
+        bytes32[] merkleProof;
+    }
+
+    // =================================================================
+    //  Hybrid (dual secp256k1) attestation registry
+    // =================================================================
 
     mapping(address => bytes32) public hybridPqcPublicKeys;
     mapping(address => uint256) public hybridPqcKeyRotationCount;
 
-    /// @notice Separate nonce counter for the PQC verifier, distinct
-    ///         from the OZ `Nonces` nonce used by `ERC20Permit`.  This
-    ///         keeps the PQC replay space isolated from the
-    ///         `permit` replay space so that a permit signature and
-    ///         a PQC signature from the same account do not collide.
+    /// @notice Replay counter for `verifyHybridSignature`, deliberately
+    ///         separate from the `Nonces` counter used by `permit` and
+    ///         `delegateBySig` so the two replay spaces cannot collide.
     mapping(address => uint256) public pqcNonces;
 
     bytes32 private constant PQC_TYPEHASH =
         keccak256("HybridPQC(address signer,bytes32 hybridKeyHash,bytes32 actionHash,uint256 pqcNonce)");
 
-    // -----------------------------------------------------------------
-    //  PQC-WOTS+ (post-quantum, on-chain hash-based signature)
-    //
-    //  This is the *real* on-chain post-quantum verifier.  It is
-    //  built on top of the PqcWotsPlus library, which performs the
-    //  Winternitz-One-Time-Signature-Plus verification entirely in
-    //  keccak256 hash chains (no secp256k1, no ecrecover, no
-    //  registered second signer).  The verifier is bound to the
-    //  user by a Merkle root of one-time WOTS+ public keys,
-    //  registered by the user and committed in the contract.
-    //
-    //  For an account to authorise a PQ action, the user:
-    //    1. Generates N independent WOTS+ keypairs off-chain
-    //       (each consisting of a 3-element randomiser `r`, a key
-    //       id `k`, and a 133-element public key `pk`).
-    //    2. Computes N leaf commitments:
-    //         leaf_i = keccak256(abi.encodePacked(r_i, k_i, pk_i))
-    //    3. Builds a binary Merkle tree over the N leaves and
-    //       registers the 32-byte root via `registerWotsMerkleRoot`.
-    //    4. For each action, uses one of the N leaves once:
-    //         - encodes the 32-byte actionHash as 128 base-4
-    //           digits (off-chain);
-    //         - signs the message with the corresponding WOTS+
-    //           secret key (off-chain);
-    //         - submits the signature, the public key, the
-    //           randomiser, the key id, the leaf index, and the
-    //           Merkle authentication path.
-    //  The contract performs *all* verification on-chain:
-    //    - WOTS+ chain verification (133 hash chains, ~200 keccak256
-    //      calls on average);
-    //    - Merkle proof verification (log2(N) keccak256 calls);
-    //    - leaf-index reuse check (SLOAD on a bitmap word);
-    //    - leaf-index mark-used (SSTORE on a bitmap word).
-    //  No secp256k1 signature is involved.
-    //
-    //  Capacity model
-    //  --------------
-    //  WOTS+ is one-time per leaf.  This contract supports
-    //  effectively-unlimited signature capacity via two
-    //  mechanisms, used in combination:
-    //
-    //    (1) **Large trees.** The on-chain verifier accepts a
-    //        Merkle tree of up to `WOTS_TREE_LEAVES = 2^20 =
-    //        1,048,576` leaves per registration.  At 2^20 leaves,
-    //        a user can perform over one million PQ-signed actions
-    //        before re-registration is required.  Per-leaf gas cost
-    //        does not increase with tree size; only the
-    //        authentication-path length does (and that scales
-    //        logarithmically: 8 levels for 2^8, 20 levels for 2^20).
-    //
-    //    (2) **Seamless re-registration.** The contract supports a
-    //        two-tree "active + next" model.  A user can pre-register
-    //        a `next` tree (via `registerNextWotsMerkleRoot`) at any
-    //        time.  When the *last* leaf of the active tree is
-    //        consumed, the verifier atomically promotes the next
-    //        tree to active.  There is no moment in time when
-    //        `(active tree exhausted) AND (next tree not yet
-    //        active)`: either the active tree still has leaves
-    //        available, or the next tree is already the active
-    //        tree.  A user who has not pre-registered a next tree
-    //        by the time they exhaust the active tree will get a
-    //        clear `TreeExhaustedNoNextTree` revert and must call
-    //        `registerWotsMerkleRoot` to bootstrap a new active
-    //        tree.  A properly-run wallet/relayer keeps a next
-    //        tree pre-registered at all times and never sees this
-    //        revert.
-    //
-    //  This delivers "effectively unlimited" PQC signature
-    //  capacity from the user's perspective (a properly-run
-    //  wallet needs a one-time setup of ~1M WOTS+ keys, then a
-    //  single re-registration of a fresh ~1M-leaf tree every
-    //  ~1M actions).  It is NOT a literal "infinite signatures
-    //  from one static key" — hash-based signatures
-    //  fundamentally cannot provide that, because each signature
-    //  reveals part of the secret key.  But the practical limit
-    //  (~1M signatures per tree, seamless automatic rollover) is
-    //  far beyond any realistic user's transaction volume.
-    // -----------------------------------------------------------------
-
-    /// @notice Maximum tree size accepted by the on-chain verifier:
-    ///         2^20 = 1,048,576 leaves.
-    uint256 public constant WOTS_TREE_LEAVES = (1 << 20);
-    uint256 public constant WOTS_TREE_HEIGHT = 20;
-    uint256 public constant WOTS_TREE_LEAVES_MIN = (1 << 4);
-
-    /// @notice Number of leaves remaining in the active tree below
-    ///         which `wotsTreeApproachingExhaustion` returns true.
-    ///         Set to 256 (one full bitmap word) so that a
-    ///         wallet/relayer has at least ~256 actions of warning
-    ///         to call `registerNextWotsMerkleRoot`.  This value
-    ///         is intentionally the same as the per-word bitmap
-    ///         width, but is a `constant` rather than derived, so
-    ///         that the value can be tuned without re-keying all
-    ///         bitmaps.
-    uint256 public constant WOTS_NEAR_EXHAUSTION_THRESHOLD = 256;
-
-    /// @notice Per-account *active* Merkle root over WOTS+ public
-    ///         key leaf commitments.  Set on first registration or
-    ///         after a tree rotation.  WOTS+ leaves of the active
-    ///         tree are checked against `wotsActiveBitmap`.
-    mapping(address => bytes32) public wotsActiveMerkleRoot;
-
-    /// @notice Per-account bitmap of used WOTS+ leaves in the
-    ///         *active* tree.  Word `w` covers leaves
-    ///         `[w*256, (w+1)*256)`.  Word 0 is the only one
-    ///         written for a 256-leaf tree; larger trees use
-    ///         multiple words.
-    mapping(address => mapping(uint256 => uint256)) public wotsActiveBitmap;
-
-    /// @notice Per-account *next* (pre-registered) Merkle root.
-    ///         When the active tree is fully exhausted, the
-    ///         verifier promotes the next tree to be the new active
-    ///         tree atomically.  This is the seamless-re-registration
-    ///         primitive.  bytes32(0) means "no next tree".
-    mapping(address => bytes32) public wotsNextMerkleRoot;
-
-    /// @notice Per-account bitmap of used WOTS+ leaves in the
-    ///         *next* tree.  Same word layout as `wotsActiveBitmap`.
-    mapping(address => mapping(uint256 => uint256)) public wotsNextBitmap;
-
-    /// @notice Per-account count of leaves used in the active tree.
-    ///         Cached for the `wotsTreeApproachingExhaustion` view
-    ///         so that the frontend can poll it cheaply.
-    mapping(address => uint256) public wotsActiveLeavesUsed;
-
-    // -----------------------------------------------------------------
-    //  PQ-verifier role
-    //
-    //  `pqVerifier` is the registered address whose classical
-    //  secp256k1 signature attests to the user's PQC authorization.
-    //  `pendingPqVerifier` and `pqVerifierEffectiveTime` implement a
-    //  7-day time-locked rotation: any rotation must be queued by
-    //  the current pqVerifier, and is only effective after
-    //  `block.timestamp >= pqVerifierEffectiveTime`.  During the
-    //  delay, the current pqVerifier can cancel by re-queuing itself.
-    // -----------------------------------------------------------------
-
-    /// @notice Active PQ-verifier role (the address whose classical
-    ///         secp256k1 signature is required as the *attestation*
-    ///         in `verifyHybridSignature`).
+    /// @notice Address whose secp256k1 attestation `verifyHybridSignature`
+    ///         requires alongside the user's own signature.
     address public pqVerifier;
 
-    /// @notice Pending rotation target.  `address(0)` means "no
-    ///         rotation queued".
+    /// @notice Queued rotation target; `address(0)` means none queued.
     address public pendingPqVerifier;
 
-    /// @notice Unix timestamp at which `pendingPqVerifier` becomes
-    ///         the active `pqVerifier` (if not cancelled).
+    /// @notice Timestamp at which `pendingPqVerifier` may be accepted.
     uint256 public pqVerifierEffectiveTime;
 
-    /// @notice Minimum delay between scheduling and accepting a
-    ///         PQ-verifier rotation.  Hard-coded to 7 days.
+    /// @notice Mandatory delay between queuing and accepting a rotation.
     uint256 public constant PQ_VERIFIER_TIMELOCK = 7 days;
 
-    // -----------------------------------------------------------------
+    // =================================================================
     //  Events
-    // -----------------------------------------------------------------
+    // =================================================================
 
     event TokensPurchased(address indexed buyer, uint256 daiSpent, uint256 tokensMinted);
     event TokensExitedAndBurned(address indexed seller, uint256 tokensBurned, uint256 daiReceived);
+
     event HybridPqcKeyRegistered(address indexed account, bytes32 hybridPublicKeyHash, uint256 rotation);
-    event HybridPqcVerified(
-        address indexed signer,
-        address indexed pqVerifier,
-        bytes32 actionHash,
-        uint256 pqcNonce
-    );
+    event HybridPqcVerified(address indexed signer, address indexed pqVerifier, bytes32 actionHash, uint256 pqcNonce);
     event PqVerifierQueued(address indexed currentVerifier, address indexed pendingVerifier, uint256 effectiveTime);
     event PqVerifierRotated(address indexed previousVerifier, address indexed newVerifier);
     event PqVerifierRotationCancelled(address indexed currentVerifier, address indexed cancelledPending);
+
     event WotsMerkleRootRegistered(address indexed account, bytes32 merkleRoot, uint256 leaves);
     event WotsNextMerkleRootRegistered(address indexed account, bytes32 merkleRoot, uint256 leaves);
+    event WotsNextMerkleRootCleared(address indexed account, bytes32 clearedRoot);
     event WotsSignatureVerified(address indexed signer, uint256 indexed leafIndex, bytes32 actionHash);
-    event WotsTreePromoted(address indexed account, bytes32 newActiveRoot, uint256 leavesRemainingAtPromotion);
-    event WotsTreeApproachingExhaustion(address indexed account, bytes32 activeRoot, uint256 leavesUsed, uint256 leavesRemaining);
+    event WotsTreePromoted(address indexed account, bytes32 newActiveRoot, uint256 leaves);
+    event WotsTreeApproachingExhaustion(
+        address indexed account, bytes32 activeRoot, uint256 leavesUsed, uint256 leavesRemaining
+    );
+    event PqcGuardEnabled(address indexed account, bytes32 activeRoot);
+    event PqcGuardDisabled(address indexed account);
 
-    // -----------------------------------------------------------------
+    // =================================================================
     //  Errors
-    // -----------------------------------------------------------------
+    // =================================================================
 
     error ZeroSigner();
     error ZeroVerifier();
@@ -368,430 +370,566 @@ contract Obscura is
     error RotationNotYetDue();
     error NoRotationPending();
     error SameVerifier();
+
     error TreeExhaustedNoNextTree();
     error NextTreeAlreadyRegistered();
+    error NoNextTreeRegistered();
+    error NoActiveTree();
+    error EmptyMerkleRoot();
+    error EmptyKeyCommitment();
+    error BadTreeHeight();
+    error BadMerkleProofLength();
+    error PqcGuardActive();
+    error PqcGuardNotEnabled();
+    error PqcGuardAlreadyEnabled();
 
-    // -----------------------------------------------------------------
+    error ZeroAmount();
+    error AmountTooLarge();
+    error ExceedsMaxSupply();
+    error ExceedsCirculatingSupply();
+    error InsufficientBalance();
+    error InsufficientReserve();
+    error SlippageExceeded(uint256 expected, uint256 bound);
+    error BadErc1363Return();
+    error Erc1363ReceiverNotImplemented();
+    error Erc1363SpenderNotImplemented();
+
+    // =================================================================
     //  Construction
-    // -----------------------------------------------------------------
+    // =================================================================
 
-    /// @notice Deploys the protocol.  The `initialPqVerifier` argument
-    ///         sets the registered PQ-verifier role at construction
-    ///         time, removing the need for any post-deploy bootstrap
-    ///         step (and any test-only storage-slot poke).
-    /// @param initialPqVerifier  The address whose classical secp256k1
-    ///         signature will serve as the *attestation* in
-    ///         `verifyHybridSignature`.  Pass `address(0)` to leave
-    ///         the role un-set (fail-closed posture: every
-    ///         `verifyHybridSignature` call reverts with
-    ///         `ZeroVerifier` until the role is rotated in via the
-    ///         7-day time-lock).
+    /**
+     * @param initialPqVerifier Address registered as the hybrid
+     *        attestation role. Pass `address(0)` for the fail-closed
+     *        posture: `verifyHybridSignature` then reverts with
+     *        `ZeroVerifier` on every call and the role can never be
+     *        set (rotation is gated on the current role holder), which
+     *        is the correct choice for a deployment that relies solely
+     *        on the native PQC-WOTS+ path.
+     */
     constructor(address initialPqVerifier)
         ERC20("Obscura", "OBS")
         ERC20Capped(MAX_SUPPLY)
         ERC20Permit("Obscura")
     {
-        // The initial 100B mint is structurally capped by
-        // `ERC20Capped._update` which checks `totalSupply <= cap` on
-        // every mint (including the constructor's).  Because
-        // `INITIAL_MINT < MAX_SUPPLY`, this reverts on drift.
+        // `_update` records `totalMinted`; the cap is enforced by both
+        // `ERC20Capped._update` and `ERC20Votes._update`.
         _mint(RECIPIENT, INITIAL_MINT);
-        unchecked {
-            totalMinted = INITIAL_MINT;
-        }
-
-        // The PQ-verifier role is set directly via the constructor
-        // argument.  When `initialPqVerifier` is `address(0)`, the
-        // contract remains in the deliberate fail-closed posture
-        // documented in the NatSpec above; the role can still be
-        // rotated in via the 7-day time-lock (`setPqVerifier` is
-        // gated by `msg.sender != pqVerifier`, so the first rotation
-        // can only be performed by an EOA whose address was
-        // registered as the initial verifier, or by the deployer if
-        // the initial verifier is `address(0)` only via a separate
-        // governance path -- for the latter, the role stays
-        // fail-closed).
         pqVerifier = initialPqVerifier;
     }
 
-    // -----------------------------------------------------------------
-    //  Views for UI / future DAO vault
-    // -----------------------------------------------------------------
+    // =================================================================
+    //  ERC-6372 clock — timestamp based
+    //
+    //  Arbitrum One's `block.number` reports an *estimate* of the L1
+    //  block height and advances irregularly with respect to L2 time,
+    //  which makes it unsuitable as a governance clock. OZ's guidance
+    //  for L2s is to switch the `Votes` clock to timestamps; doing so
+    //  here means any future DAO built on `getPastVotes` measures
+    //  voting periods in real seconds.
+    // =================================================================
 
-    /// @notice DAI reserve held by this contract, in DAI-wei.  Useful
-    ///         for off-chain UIs and for any future vault contract to
-    ///         audit the contract's exit-payout capacity.
-    function daiReserve() external view returns (uint256) {
+    function clock() public view override returns (uint48) {
+        return uint48(block.timestamp);
+    }
+
+    // solhint-disable-next-line func-name-mixedcase
+    function CLOCK_MODE() public pure override returns (string memory) {
+        return "mode=timestamp";
+    }
+
+    // =================================================================
+    //  OZ override resolution
+    // =================================================================
+
+    /**
+     * @dev C3 linearisation, most-derived first:
+     *        Obscura -> ERC20Votes -> ERC20Permit -> ERC20Burnable
+     *                -> ERC20Capped -> ERC20 -> ...
+     *      so `super._update` here reaches `ERC20Votes._update`, which
+     *      calls through to `ERC20Capped._update`, which calls
+     *      `ERC20._update`. Both supply ceilings (the 1 T cap and the
+     *      uint208 checkpoint ceiling) and the voting-unit transfer
+     *      therefore execute on every single balance change, including
+     *      the constructor mint.
+     */
+    function _update(address from, address to, uint256 value) internal override(ERC20Capped, ERC20Votes, ERC20) {
+        // ---- PQC guard: every debit from a guarded account must be
+        //      backed by a WOTS+ authorisation armed in this same call.
+        if (from != address(0) && pqcGuardEnabled[from]) {
+            PqcAuth memory auth = _pqcAuth;
+            if (!auth.armed || auth.from != from || auth.to != to || auth.value != value) {
+                revert PqcGuardActive();
+            }
+            delete _pqcAuth;
+        }
+
+        super._update(from, to, value);
+
+        if (from == address(0)) {
+            unchecked {
+                totalMinted += value;
+            }
+        }
+        if (to == address(0)) {
+            unchecked {
+                totalBurned += value;
+            }
+        }
+    }
+
+    function _maxSupply() internal pure override returns (uint256) {
+        return MAX_SUPPLY;
+    }
+
+    function nonces(address owner) public view override(ERC20Permit, Nonces) returns (uint256) {
+        return super.nonces(owner);
+    }
+
+    // =================================================================
+    //  Views for UI / future DAO vault
+    // =================================================================
+
+    /// @notice DAI-wei held by this contract and available to pay exits.
+    function daiReserve() public view returns (uint256) {
         return IERC20(ARBITRUM_DAI).balanceOf(address(this));
     }
 
-    /// @notice Sum of all OBS that have ever been minted, including
-    ///         the initial mint.  Frontend-friendly.
+    /// @notice Total OBS-wei ever minted. Frontend alias for `totalMinted`.
     function totalMintedView() external view returns (uint256) {
         return totalMinted;
     }
 
-    /// @notice Sum of all OBS that have ever been burned via
-    ///         `exitToDAI`.  Frontend-friendly.
+    /// @notice Total OBS-wei ever burned. Frontend alias for `totalBurned`.
     function totalBurnedView() external view returns (uint256) {
         return totalBurned;
     }
 
-    /// @notice True iff a PQ-verifier rotation is queued but not
-    ///         yet effective.  Returns false if no rotation is
-    ///         pending.  A pending rotation can be cancelled by
-    ///         the current verifier.
+    /// @notice OBS-wei still mintable before the 1 T cap is reached.
+    function remainingMintable() public view returns (uint256) {
+        uint256 s = totalSupply();
+        return s >= MAX_SUPPLY ? 0 : MAX_SUPPLY - s;
+    }
+
+    /// @notice Burned supply as a fraction of everything ever minted,
+    ///         in basis points (10000 = 100%). Zero before the first burn.
+    function burnedRatioBps() public view returns (uint256) {
+        uint256 minted = totalMinted;
+        if (minted == 0) return 0;
+        return (totalBurned * 10_000) / minted;
+    }
+
+    /**
+     * @notice One call that returns everything an exit / burn counter
+     *         UI needs. Reading it costs a single `eth_call`.
+     * @return burned            OBS-wei burned by any path.
+     * @return exitedViaCurve    OBS-wei burned specifically via the exit path.
+     * @return exits             Number of successful exit calls.
+     * @return daiPaidOut        DAI-wei paid out to exiting holders.
+     * @return circulating       Current `totalSupply()`.
+     * @return minted            OBS-wei ever minted.
+     * @return burnedBps         `burnedRatioBps()`.
+     * @return reserve           Current DAI reserve.
+     */
+    function exitStats()
+        external
+        view
+        returns (
+            uint256 burned,
+            uint256 exitedViaCurve,
+            uint256 exits,
+            uint256 daiPaidOut,
+            uint256 circulating,
+            uint256 minted,
+            uint256 burnedBps,
+            uint256 reserve
+        )
+    {
+        return (
+            totalBurned,
+            totalExited,
+            exitCount,
+            totalDaiPaidOut,
+            totalSupply(),
+            totalMinted,
+            burnedRatioBps(),
+            daiReserve()
+        );
+    }
+
+    /**
+     * @notice Notional DAI-wei the curve would owe if the entire
+     *         circulating supply exited at once — the integral of the
+     *         price curve from 0 to `totalSupply()`.
+     */
+    function curveLiabilities() public view returns (uint256) {
+        uint256 s = totalSupply();
+        if (s == 0) return 0;
+        uint256 endPrice = BASE_PRICE + ((s * SLOPE) / 1e18);
+        return (s * ((BASE_PRICE + endPrice) / 2)) / 1e18;
+    }
+
+    /**
+     * @notice Reserve coverage of `curveLiabilities()` in basis points.
+     *         Values far below 10000 are expected and are a direct
+     *         consequence of the un-backed 100 B initial mint; see the
+     *         solvency disclosure in the contract NatSpec. Returns
+     *         `type(uint256).max` when there are no liabilities.
+     */
+    function reserveBackingRatioBps() external view returns (uint256) {
+        uint256 liabilities = curveLiabilities();
+        if (liabilities == 0) return type(uint256).max;
+        return (daiReserve() * 10_000) / liabilities;
+    }
+
+    /// @notice True while a PQ-verifier rotation is queued but not yet due.
     function pqVerifierRotationPending() external view returns (bool) {
         return pendingPqVerifier != address(0) && block.timestamp < pqVerifierEffectiveTime;
     }
 
-    // -----------------------------------------------------------------
-    //  WOTS+ capacity views (for frontend / relayer polling)
-    // -----------------------------------------------------------------
+    // =================================================================
+    //  WOTS+ capacity views
+    // =================================================================
 
-    /// @notice True iff the active tree has fewer than
-    ///         `WOTS_NEAR_EXHAUSTION_THRESHOLD` leaves remaining.
-    ///         A wallet/relayer should poll this view and, when
-    ///         it returns true, call `registerNextWotsMerkleRoot`
-    ///         to pre-register a fresh tree.  Note: the
-    ///         `WotsTreeApproachingExhaustion` event is emitted on
-    ///         every verification that crosses the threshold, so
-    ///         the frontend can also react to events instead of
-    ///         polling.
+    function wotsActiveMerkleRoot(address account) public view returns (bytes32) {
+        return _activeTree[account].root;
+    }
+
+    function wotsActiveTreeHeight(address account) public view returns (uint8) {
+        return _activeTree[account].height;
+    }
+
+    /// @notice Number of leaves in the account's active tree (2^height),
+    ///         or 0 if no tree is registered.
+    function wotsActiveTreeLeaves(address account) public view returns (uint256) {
+        WotsTree storage t = _activeTree[account];
+        if (t.root == bytes32(0)) return 0;
+        return uint256(1) << t.height;
+    }
+
+    function wotsActiveEpoch(address account) external view returns (uint32) {
+        return _activeTree[account].epoch;
+    }
+
+    function wotsActiveLeavesUsed(address account) public view returns (uint256) {
+        return _activeTree[account].leavesUsed;
+    }
+
+    /// @notice Used-leaf bitmap word `word` of the account's *current*
+    ///         tree epoch. Retained for parity with the previous ABI.
+    function wotsActiveBitmap(address account, uint256 word) external view returns (uint256) {
+        return _wotsBitmap[account][_activeTree[account].epoch][word];
+    }
+
+    function wotsLeafUsed(address account, uint256 leafIndex) external view returns (bool) {
+        uint256 epoch = _activeTree[account].epoch;
+        return _wotsBitmap[account][epoch][leafIndex >> 8] & (uint256(1) << (leafIndex & 255)) != 0;
+    }
+
+    function wotsActiveLeavesRemaining(address account) public view returns (uint256) {
+        uint256 leaves = wotsActiveTreeLeaves(account);
+        if (leaves == 0) return 0;
+        uint256 used = _activeTree[account].leavesUsed;
+        return used >= leaves ? 0 : leaves - used;
+    }
+
+    /// @dev Warning threshold, clamped so that small trees do not warn
+    ///      from their very first signature.
+    function _exhaustionThreshold(uint256 leaves) private pure returns (uint256) {
+        uint256 quarter = leaves >> 2;
+        return quarter < WOTS_NEAR_EXHAUSTION_THRESHOLD ? quarter : WOTS_NEAR_EXHAUSTION_THRESHOLD;
+    }
+
+    /// @notice True once the active tree drops below its warning
+    ///         threshold. Wallets should call
+    ///         `registerNextWotsMerkleRoot` when this turns true.
     function wotsTreeApproachingExhaustion(address account) external view returns (bool) {
-        if (wotsActiveMerkleRoot[account] == bytes32(0)) return false;
-        uint256 used = wotsActiveLeavesUsed[account];
-        if (used > WOTS_TREE_LEAVES) return false; // never
-        uint256 remaining = WOTS_TREE_LEAVES - used;
-        return remaining < WOTS_NEAR_EXHAUSTION_THRESHOLD;
+        uint256 leaves = wotsActiveTreeLeaves(account);
+        if (leaves == 0) return false;
+        return wotsActiveLeavesRemaining(account) < _exhaustionThreshold(leaves);
     }
 
-    /// @notice Number of leaves remaining in the active tree for
-    ///         `account`.  Returns 0 if no tree is registered.
-    function wotsActiveLeavesRemaining(address account) external view returns (uint256) {
-        if (wotsActiveMerkleRoot[account] == bytes32(0)) return 0;
-        uint256 used = wotsActiveLeavesUsed[account];
-        if (used >= WOTS_TREE_LEAVES) return 0;
-        return WOTS_TREE_LEAVES - used;
-    }
-
-    /// @notice True iff a `next` tree is currently pre-registered
-    ///         for `account`.  A "good citizen" wallet/relayer
-    ///         keeps this true at all times so that the active
-    ///         tree can be exhausted without the user ever seeing
-    ///         a revert.
     function wotsNextTreeRegistered(address account) external view returns (bool) {
         return wotsNextMerkleRoot[account] != bytes32(0);
     }
 
-    // -----------------------------------------------------------------
-    //  PQ-verifier rotation (time-locked, governance-controlled)
-    // -----------------------------------------------------------------
-
-    /// @notice Queue a rotation of the PQ-verifier role.  Only the
-    ///         currently active `pqVerifier` may call this.  The
-    ///         pending rotation becomes effective after
-    ///         `PQ_VERIFIER_TIMELOCK` (7 days).  During the delay,
-    ///         the current verifier may cancel by re-queuing itself
-    ///         (or by queuing a different address).
-    /// @param newVerifier  The new verifier address.  Must be
-    ///         non-zero and must differ from the current verifier.
-    function setPqVerifier(address newVerifier) external {
-        if (msg.sender != pqVerifier) revert NotPqVerifier();
-        if (newVerifier == address(0)) revert ZeroVerifier();
-        if (newVerifier == pqVerifier) revert SameVerifier();
-        if (pendingPqVerifier != address(0)) revert RotationAlreadyPending();
-        pendingPqVerifier = newVerifier;
-        unchecked {
-            pqVerifierEffectiveTime = block.timestamp + PQ_VERIFIER_TIMELOCK;
-        }
-        emit PqVerifierQueued(pqVerifier, newVerifier, pqVerifierEffectiveTime);
-    }
-
-    /// @notice Accept a previously queued PQ-verifier rotation.
-    ///         Reverts if the time-lock has not elapsed.  After
-    ///         this call, `pqVerifier` is the new address and
-    ///         `pendingPqVerifier` is cleared.
-    function acceptPqVerifier() external {
-        if (pendingPqVerifier == address(0)) revert NoRotationPending();
-        if (block.timestamp < pqVerifierEffectiveTime) revert RotationNotYetDue();
-        address previous = pqVerifier;
-        address newV = pendingPqVerifier;
-        pqVerifier = newV;
-        delete pendingPqVerifier;
-        delete pqVerifierEffectiveTime;
-        emit PqVerifierRotated(previous, newV);
-    }
-
-    /// @notice Cancel a pending PQ-verifier rotation.  Only the
-    ///         current verifier may cancel.  This is the
-    ///         fail-safe if a queued rotation was a mistake.
-    function cancelPqVerifierRotation() external {
-        if (msg.sender != pqVerifier) revert NotPqVerifier();
-        if (pendingPqVerifier == address(0)) revert NoRotationPending();
-        address cancelled = pendingPqVerifier;
-        delete pendingPqVerifier;
-        delete pqVerifierEffectiveTime;
-        emit PqVerifierRotationCancelled(pqVerifier, cancelled);
-    }
-
-    // -----------------------------------------------------------------
-    //  Hybrid PQC registration
-    // -----------------------------------------------------------------
+    // =================================================================
+    //  WOTS+ tree registration
+    // =================================================================
 
     /**
-     * @notice Registers (or rotates) a hybrid public-key commitment
-     *         for the caller.  The commitment is the keccak256 of
-     *         the caller's serialized (Dilithium_PK, Ed25519_PK)
-     *         pair as constructed off-chain.
+     * @notice Register the caller's *active* Merkle root of one-time
+     *         WOTS+ public keys.
+     *
+     *         Off-chain preparation, per leaf `i`:
+     *           1. Generate an independent WOTS+ keypair `(r_i, k_i, pk_i)`
+     *              where `r_i` is 3 bitmasks, `k_i` a uint256 key id and
+     *              `pk_i` 133 chain endpoints.
+     *           2. `leaf_i = keccak256(abi.encodePacked(r_i, k_i, pk_i))`.
+     *           3. Build a binary Merkle tree with
+     *              `parent = keccak256(abi.encodePacked(left, right))`
+     *              over exactly `2**height` leaves.
+     *
+     * @param merkleRoot Root of that tree.
+     * @param height     Tree height, in [4, 20] — i.e. 16 to 1,048,576
+     *                   one-time signatures. The height is stored and
+     *                   every later proof must be exactly this long,
+     *                   which pins each leaf to a single position and
+     *                   removes any ambiguity about the tree's shape.
+     *
+     *         Registering rotates the epoch, so the previous tree's
+     *         used-leaf bitmap is discarded in O(1) and every leaf of
+     *         the new tree starts unused. Any pre-registered `next`
+     *         tree belonged to the old chain of trees and is cleared.
+     *
+     *         While the caller's PQC guard is enabled this function
+     *         reverts: use `pqcRotateWotsMerkleRoot`, which requires a
+     *         signature from the tree being replaced. Otherwise a
+     *         stolen secp256k1 key could simply install a fresh tree
+     *         and walk straight past the guard.
      */
-    function registerHybridPqcKey(bytes32 hybridPublicKeyHash) external {
-        if (hybridPublicKeyHash == bytes32(0)) revert("Obscura: Empty hybrid key commitment");
-        hybridPqcPublicKeys[msg.sender] = hybridPublicKeyHash;
-        unchecked {
-            hybridPqcKeyRotationCount[msg.sender] += 1;
-        }
-        emit HybridPqcKeyRegistered(msg.sender, hybridPublicKeyHash, hybridPqcKeyRotationCount[msg.sender]);
+    function registerWotsMerkleRoot(bytes32 merkleRoot, uint8 height) public {
+        if (pqcGuardEnabled[msg.sender]) revert PqcGuardActive();
+        _setActiveTree(msg.sender, merkleRoot, height);
     }
-
-    // -----------------------------------------------------------------
-    //  PQC-WOTS+ (real on-chain post-quantum signature) registration
-    // -----------------------------------------------------------------
-
-    /// @notice Register a Merkle root of one-time WOTS+ public keys
-    ///         as the user's *active* tree.  The user MUST
-    ///         pre-compute the tree off-chain:
-    ///           1. Generate N independent WOTS+ keypairs `(r_i,
-    ///              k_i, pk_i)`.
-    ///           2. Compute `leaf_i = keccak256(abi.encodePacked(r_i,
-    ///              k_i, pk_i))`.
-    ///           3. Build a binary Merkle tree over the N leaves
-    ///              where `parent = keccak256(abi.encodePacked(left,
-    ///              right))`.
-    ///           4. Pass the 32-byte root to this function.
-    ///         N must be a power of two in [WOTS_TREE_LEAVES_MIN,
-    ///         WOTS_TREE_LEAVES].
-    ///
-    ///         This is the *bootstrap* function — it sets the
-    ///         active tree.  It is also the recovery function: if
-    ///         the user exhausts the active tree without a
-    ///         pre-registered next tree, the next call to
-    ///         `verifyPqcWotsSignature` reverts with
-    ///         `TreeExhaustedNoNextTree`, and the user must call
-    ///         this function to bootstrap a new active tree.
-    ///
-    ///         Re-registration overwrites the previous active root,
-    ///         resets the active bitmap, and clears any
-    ///         pre-registered next tree.
-    function registerWotsMerkleRoot(bytes32 merkleRoot) external {
-        if (merkleRoot == bytes32(0)) revert("Obscura: Empty WOTS merkle root");
-        // Clear the previous tree's bitmap.  We need to clear all
-        // bitmap words that may have been dirtied, up to the
-        // number of words that fit the previously-used leaf count.
-        // At most WOTS_TREE_LEAVES / 256 = 4096 words can ever be
-        // dirty.  Iterating up to ceil(used / 256) is sufficient.
-        uint256 prevUsed = wotsActiveLeavesUsed[msg.sender];
-        uint256 wordsToClear = (prevUsed + 255) >> 8;
-        for (uint256 w = 0; w < wordsToClear; w++) {
-            delete wotsActiveBitmap[msg.sender][w];
-        }
-        wotsActiveMerkleRoot[msg.sender] = merkleRoot;
-        // Reset the used-leaf bitmap: the new tree has fresh leaves.
-        wotsActiveLeavesUsed[msg.sender] = 0;
-        // Clear the next tree slot: any pre-registered next tree
-        // belonged to the previous active tree and is now stale.
-        if (wotsNextMerkleRoot[msg.sender] != bytes32(0)) {
-            delete wotsNextMerkleRoot[msg.sender];
-        }
-        emit WotsMerkleRootRegistered(msg.sender, merkleRoot, WOTS_TREE_LEAVES);
-    }
-
-    /// @notice Pre-register a *next* Merkle root.  This is the
-    ///         seamless-re-registration primitive.  When the active
-    ///         tree is fully exhausted, the on-chain verifier
-    ///         atomically promotes the next tree to be the new
-    ///         active tree.  The user therefore experiences no gap
-    ///         in signing capability.
-    ///
-    ///         A wallet/relayer that monitors
-    ///         `wotsTreeApproachingExhaustion(account)` (or the
-    ///         `WotsTreeApproachingExhaustion` event) should call
-    ///         this function when the active tree has fewer than
-    ///         `WOTS_NEAR_EXHAUSTION_THRESHOLD` leaves remaining.
-    ///         Calling this function *before* the active tree is
-    ///         exhausted is the recommended pattern.
-    ///
-    ///         Re-registration overwrites any previously-registered
-    ///         next tree.  Cannot be called when the active tree
-    ///         is already fully exhausted and a next tree is
-    ///         already being used as the active tree (the user
-    ///         must wait for the promotion to complete, which is
-    ///         instantaneous).
-    function registerNextWotsMerkleRoot(bytes32 merkleRoot) external {
-        if (merkleRoot == bytes32(0)) revert("Obscura: Empty WOTS merkle root");
-        if (wotsActiveMerkleRoot[msg.sender] == bytes32(0)) revert("Obscura: No active tree to follow");
-        // The next-tree slot must be empty at the time of the
-        // call.  If a next tree is already registered, the user
-        // must consume the current active tree first (or call
-        // `clearNextWotsMerkleRoot` explicitly).
-        if (wotsNextMerkleRoot[msg.sender] != bytes32(0)) revert NextTreeAlreadyRegistered();
-        wotsNextMerkleRoot[msg.sender] = merkleRoot;
-        emit WotsNextMerkleRootRegistered(msg.sender, merkleRoot, WOTS_TREE_LEAVES);
-    }
-
-    /// @notice Cancel a pre-registered next tree.  Useful if the
-    ///         pre-registration was a mistake.  Cannot be called
-    ///         when the active tree is fully exhausted (the next
-    ///         tree has already been promoted and this slot is
-    ///         empty).
-    function clearNextWotsMerkleRoot() external {
-        bytes32 next = wotsNextMerkleRoot[msg.sender];
-        if (next == bytes32(0)) revert("Obscura: No next tree registered");
-        delete wotsNextMerkleRoot[msg.sender];
-        emit WotsNextMerkleRootRegistered(msg.sender, bytes32(0), 0);
-    }
-
-    // -----------------------------------------------------------------
-    //  PQC-WOTS+ (real on-chain post-quantum signature) verification
-    // -----------------------------------------------------------------
 
     /**
-     * @notice Real on-chain post-quantum signature verification.
-     *         Verifies a Winternitz-One-Time-Signature-Plus
-     *         signature (w=4, 32-byte message) over `actionHash`,
-     *         bound to `msg.sender` via a Merkle proof against
-     *         either the active or the pre-registered next tree.
+     * @notice Rotate the active tree while the PQC guard is on.
+     *         Authorised by a WOTS+ signature from the *outgoing*
+     *         tree, so possession of the current post-quantum secret
+     *         is required to install a successor.
+     */
+    function pqcRotateWotsMerkleRoot(bytes32 merkleRoot, uint8 height, WotsProof calldata proof) external {
+        if (!pqcGuardEnabled[msg.sender]) revert PqcGuardNotEnabled();
+        bytes32 actionHash = rotateTreeActionHash(msg.sender, merkleRoot, height);
+        _consumeWotsProof(msg.sender, actionHash, proof);
+        _setActiveTree(msg.sender, merkleRoot, height);
+    }
+
+    function _setActiveTree(address account, bytes32 merkleRoot, uint8 height) private {
+        if (merkleRoot == bytes32(0)) revert EmptyMerkleRoot();
+        if (height < WOTS_MIN_TREE_HEIGHT || height > WOTS_MAX_TREE_HEIGHT) revert BadTreeHeight();
+
+        WotsTree storage t = _activeTree[account];
+        // O(1) invalidation of the outgoing tree's used-leaf bitmap.
+        uint32 nextEpoch = t.epoch + 1;
+        t.root = merkleRoot;
+        t.height = height;
+        t.epoch = nextEpoch;
+        t.leavesUsed = 0;
+        t.exhaustionWarned = false;
+
+        if (wotsNextMerkleRoot[account] != bytes32(0)) {
+            delete wotsNextMerkleRoot[account];
+            delete wotsNextTreeHeight[account];
+        }
+
+        emit WotsMerkleRootRegistered(account, merkleRoot, uint256(1) << height);
+    }
+
+    /**
+     * @notice Pre-register the tree that will replace the active one
+     *         the instant its last leaf is consumed. Promotion happens
+     *         inside the verification that spends that last leaf, so a
+     *         wallet that always keeps a `next` tree registered never
+     *         experiences a gap in signing capability.
      *
-     *         The function:
-     *           1. Determines whether the leaf index is in the
-     *              active tree or the next tree.  Active tree is
-     *              always tried first; if the active tree is
-     *              exhausted and a next tree is registered, the
-     *              verifier atomically promotes the next tree to
-     *              active and the leaf index is interpreted
-     *              against the new active tree.
-     *           2. Checks the leaf has not been used.
-     *           3. Recomputes the leaf commitment
-     *              `keccak256(r, k, pk)` and verifies the Merkle
-     *              proof against the appropriate registered root
-     *              (real keccak256 hash chain).
-     *           4. Calls `PqcWotsPlus.verifyWots` to verify the
-     *              WOTS+ signature (real keccak256 iterated hash
-     *              chains; no ECDSA, no ecrecover, no registered
-     *              second signer).
-     *           5. Marks the leaf as used.
+     *         Only one `next` tree may be queued at a time; call
+     *         `clearNextWotsMerkleRoot` to replace a queued one.
+     */
+    function registerNextWotsMerkleRoot(bytes32 merkleRoot, uint8 height) public {
+        if (pqcGuardEnabled[msg.sender]) revert PqcGuardActive();
+        _setNextTree(msg.sender, merkleRoot, height);
+    }
+
+    /// @notice PQC-authorised variant of `registerNextWotsMerkleRoot`.
+    function pqcRegisterNextWotsMerkleRoot(bytes32 merkleRoot, uint8 height, WotsProof calldata proof) external {
+        if (!pqcGuardEnabled[msg.sender]) revert PqcGuardNotEnabled();
+        bytes32 actionHash = registerNextActionHash(msg.sender, merkleRoot, height);
+        _consumeWotsProof(msg.sender, actionHash, proof);
+        _setNextTree(msg.sender, merkleRoot, height);
+    }
+
+    function _setNextTree(address account, bytes32 merkleRoot, uint8 height) private {
+        if (merkleRoot == bytes32(0)) revert EmptyMerkleRoot();
+        if (height < WOTS_MIN_TREE_HEIGHT || height > WOTS_MAX_TREE_HEIGHT) revert BadTreeHeight();
+        if (_activeTree[account].root == bytes32(0)) revert NoActiveTree();
+        if (wotsNextMerkleRoot[account] != bytes32(0)) revert NextTreeAlreadyRegistered();
+
+        wotsNextMerkleRoot[account] = merkleRoot;
+        wotsNextTreeHeight[account] = height;
+        emit WotsNextMerkleRootRegistered(account, merkleRoot, uint256(1) << height);
+    }
+
+    /// @notice Withdraw a queued `next` tree.
+    function clearNextWotsMerkleRoot() public {
+        if (pqcGuardEnabled[msg.sender]) revert PqcGuardActive();
+        _clearNextTree(msg.sender);
+    }
+
+    /// @notice PQC-authorised variant of `clearNextWotsMerkleRoot`.
+    function pqcClearNextWotsMerkleRoot(WotsProof calldata proof) external {
+        if (!pqcGuardEnabled[msg.sender]) revert PqcGuardNotEnabled();
+        bytes32 actionHash = clearNextActionHash(msg.sender);
+        _consumeWotsProof(msg.sender, actionHash, proof);
+        _clearNextTree(msg.sender);
+    }
+
+    function _clearNextTree(address account) private {
+        bytes32 next = wotsNextMerkleRoot[account];
+        if (next == bytes32(0)) revert NoNextTreeRegistered();
+        delete wotsNextMerkleRoot[account];
+        delete wotsNextTreeHeight[account];
+        emit WotsNextMerkleRootCleared(account, next);
+    }
+
+    // =================================================================
+    //  WOTS+ verification core
+    // =================================================================
+
+    /**
+     * @dev The single place where a WOTS+ authorisation is checked and
+     *      consumed. Ordering is deliberate: cheap structural checks,
+     *      then the used-leaf test, then the ~400-keccak256 signature
+     *      and Merkle verification, then the state write. No external
+     *      call is made anywhere in this path, so it cannot re-enter.
+     */
+    /**
+     * @dev Single implementation of "is this WOTS+ authorisation valid
+     *      for `actionHash` under `root`", shared by the mutating and
+     *      the simulation paths.
      *
-     *         Returns `true` on success.  Reverts on any failure.
-     *         The function is `nonReentrant`-safe; it does not make
-     *         any external calls.
+     *      Keeping it in one place matters for more than tidiness: an
+     *      earlier revision called `verifyWotsBound` and then, on
+     *      failure, re-ran `verifyWots` to classify the error, which
+     *      inlined the 133-chain verifier three times over and pushed
+     *      the deployed bytecode past the 24,576-byte EIP-170 limit.
      *
-     *         Failure mode: if the active tree is exhausted and
-     *         no next tree is pre-registered, this function
-     *         reverts with `TreeExhaustedNoNextTree`.  The user
-     *         (or their wallet/relayer) must then call
-     *         `registerWotsMerkleRoot` to bootstrap a new active
-     *         tree.
+     *      `actionHash` is re-encoded to base-4 on chain, so the caller
+     *      cannot substitute a message for the one they signed.
+     */
+    function _checkWots(bytes32 actionHash, WotsProof memory proof, bytes32 root, bool doRevert)
+        private
+        pure
+        returns (bool)
+    {
+        bytes32[] memory m = PqcWotsPlus.encodeMessageBase4(actionHash);
+        if (!PqcWotsPlus.verifyWots(m, proof.sigma, proof.pk, proof.r, proof.k)) {
+            if (doRevert) revert PqcWotsPlus.WotsChainMismatch();
+            return false;
+        }
+        bytes32 leaf = PqcWotsPlus.leafCommitment(proof.r, proof.k, proof.pk);
+        if (!PqcWotsPlus.verifyMerkleProof(root, leaf, proof.merkleProof, proof.leafIndex)) {
+            if (doRevert) revert PqcWotsPlus.MerkleProofMismatch();
+            return false;
+        }
+        return true;
+    }
+
+    function _consumeWotsProof(address account, bytes32 actionHash, WotsProof memory proof) private {
+        WotsTree storage t = _activeTree[account];
+        bytes32 root = t.root;
+        if (root == bytes32(0)) revert NoActiveTree();
+
+        uint256 height = t.height;
+        uint256 leaves = uint256(1) << height;
+        uint256 used = t.leavesUsed;
+        uint32 epoch = t.epoch;
+
+        // Atomic promotion of the pre-registered next tree.
+        if (used >= leaves) {
+            bytes32 nextRoot = wotsNextMerkleRoot[account];
+            if (nextRoot == bytes32(0)) revert TreeExhaustedNoNextTree();
+            uint8 nextHeight = wotsNextTreeHeight[account];
+
+            epoch += 1;
+            root = nextRoot;
+            height = nextHeight;
+            leaves = uint256(1) << nextHeight;
+            used = 0;
+
+            t.root = nextRoot;
+            t.height = nextHeight;
+            t.epoch = epoch;
+            t.leavesUsed = 0;
+            t.exhaustionWarned = false;
+            delete wotsNextMerkleRoot[account];
+            delete wotsNextTreeHeight[account];
+
+            emit WotsTreePromoted(account, nextRoot, leaves);
+        }
+
+        if (proof.leafIndex >= leaves) revert PqcWotsPlus.LeafIndexOutOfRange();
+        if (proof.merkleProof.length != height) revert BadMerkleProofLength();
+
+        uint256 word = proof.leafIndex >> 8;
+        uint256 bit = uint256(1) << (proof.leafIndex & 255);
+        uint256 bitmapWord = _wotsBitmap[account][epoch][word];
+        if (bitmapWord & bit != 0) revert PqcWotsPlus.LeafAlreadyUsed();
+
+        _checkWots(actionHash, proof, root, true);
+
+        _wotsBitmap[account][epoch][word] = bitmapWord | bit;
+        uint256 newUsed;
+        unchecked {
+            newUsed = used + 1;
+            wotsNonces[account] += 1;
+        }
+        t.leavesUsed = newUsed;
+
+        uint256 remaining = leaves - newUsed;
+        if (!t.exhaustionWarned && remaining < _exhaustionThreshold(leaves)) {
+            t.exhaustionWarned = true;
+            emit WotsTreeApproachingExhaustion(account, root, newUsed, remaining);
+        }
+
+        emit WotsSignatureVerified(account, proof.leafIndex, actionHash);
+    }
+
+    /**
+     * @notice Verify and consume a WOTS+ authorisation over an
+     *         arbitrary `actionHash` for `msg.sender`. Exposed so that
+     *         an external contract — a DAO vault, a treasury module —
+     *         can require the same post-quantum authorisation this
+     *         token uses, without re-implementing the verifier.
+     *
+     *         Reverts on any failure; returns `true` on success.
      */
     function verifyPqcWotsSignature(
         bytes32 actionHash,
-        bytes32[] calldata wotsSigma,       // 133 signature elements
-        bytes32[] calldata wotsPk,          // 133 public-key elements
-        bytes32[] calldata wotsR,           // 3 randomiser elements
-        uint256 wotsK,                       // key id
-        uint256 leafIndex,                   // 0 .. WOTS_TREE_LEAVES-1
-        bytes32[] calldata merkleProof       // WOTS_TREE_HEIGHT siblings
+        bytes32[] calldata wotsSigma,
+        bytes32[] calldata wotsPk,
+        bytes32[] calldata wotsR,
+        uint256 wotsK,
+        uint256 leafIndex,
+        bytes32[] calldata merkleProof
     ) external returns (bool) {
-        bytes32 activeRoot = wotsActiveMerkleRoot[msg.sender];
-        if (activeRoot == bytes32(0)) revert("Obscura: WOTS merkle root not registered");
-        if (leafIndex >= WOTS_TREE_LEAVES) revert PqcWotsPlus.LeafIndexOutOfRange();
+        _consumeWotsProof(
+            msg.sender,
+            actionHash,
+            WotsProof({
+                sigma: wotsSigma,
+                pk: wotsPk,
+                r: wotsR,
+                k: wotsK,
+                leafIndex: leafIndex,
+                merkleProof: merkleProof
+            })
+        );
+        return true;
+    }
 
-        // Decide which tree to verify against.  If the active
-        // tree is fully exhausted and a next tree is pre-registered,
-        // promote the next tree to active atomically.
-        uint256 activeUsed = wotsActiveLeavesUsed[msg.sender];
-        if (activeUsed >= WOTS_TREE_LEAVES) {
-            bytes32 nextRoot = wotsNextMerkleRoot[msg.sender];
-            if (nextRoot == bytes32(0)) revert TreeExhaustedNoNextTree();
-            // Atomic promotion: next tree becomes the new active
-            // tree.  Clear the previous active tree's bitmap
-            // (which is full at this point, so clear all
-            // 4096 possible words) and the next tree's bitmap
-            // (which must be empty at promotion time, because
-            // the next tree was not yet active so no leaf could
-            // have been signed against it).
-            for (uint256 w = 0; w < (WOTS_TREE_LEAVES >> 8); w++) {
-                delete wotsActiveBitmap[msg.sender][w];
-            }
-            wotsActiveMerkleRoot[msg.sender] = nextRoot;
-            wotsActiveLeavesUsed[msg.sender] = 0;
-            // The next-tree slot is now empty: the user must
-            // pre-register a fresh next tree if they want
-            // seamless rollover past the new active tree.
-            delete wotsNextMerkleRoot[msg.sender];
-            emit WotsTreePromoted(msg.sender, nextRoot, 0);
-            activeRoot = nextRoot;
-            activeUsed = 0;
-        }
-
-        // Bitmap word for the active tree.
-        uint256 wordIndex = leafIndex >> 8;
-        uint256 bit = uint256(1) << (leafIndex & 255);
-        uint256 usedWord = wotsActiveBitmap[msg.sender][wordIndex];
-        if (usedWord & bit != 0) revert PqcWotsPlus.LeafAlreadyUsed();
-
-        // (1) Bound the action to the signature.
-        // (2) Real WOTS+ chain verification.
-        // (3) Real Merkle proof verification.
-        if (
-            !PqcWotsPlus.verifyWotsBound(
-                actionHash, wotsSigma, wotsPk, wotsR, wotsK, activeRoot, merkleProof, leafIndex
-            )
-        ) {
-            // Differentiate the two failure modes for clearer audits.
-            bytes32[] memory M = PqcWotsPlus.encodeMessageBase4(actionHash);
-            if (!PqcWotsPlus.verifyWots(M, wotsSigma, wotsPk, wotsR, wotsK)) {
-                revert PqcWotsPlus.WotsChainMismatch();
-            }
-            revert PqcWotsPlus.MerkleProofMismatch();
-        }
-
-        // (4) Mark leaf as used.  Re-entrancy is impossible: this
-        //     function makes no external calls.
-        wotsActiveBitmap[msg.sender][wordIndex] = usedWord | bit;
-        unchecked {
-            wotsActiveLeavesUsed[msg.sender] = activeUsed + 1;
-        }
-
-        // (5) Emit the near-exhaustion warning event if this
-        //     verification pushed the tree below the threshold.
-        if (
-            WOTS_TREE_LEAVES - (activeUsed + 1) < WOTS_NEAR_EXHAUSTION_THRESHOLD
-            && WOTS_TREE_LEAVES - activeUsed >= WOTS_NEAR_EXHAUSTION_THRESHOLD
-        ) {
-            emit WotsTreeApproachingExhaustion(
-                msg.sender, activeRoot, activeUsed + 1, WOTS_TREE_LEAVES - (activeUsed + 1)
-            );
-        }
-
-        emit WotsSignatureVerified(msg.sender, leafIndex, actionHash);
+    /// @notice Struct-argument form of `verifyPqcWotsSignature`.
+    function verifyPqcWotsSignature(bytes32 actionHash, WotsProof calldata proof) external returns (bool) {
+        _consumeWotsProof(msg.sender, actionHash, proof);
         return true;
     }
 
     /**
-     * @notice Read-only view of the WOTS+ verification routine
-     *         (does NOT mutate the used-leaf bitmap or the
-     *         active/next tree bookkeeping).  Returns `true` iff
-     *         the signature, Merkle proof, and leaf index are all
-     *         valid against the current active tree; does NOT mark
-     *         the leaf as used.  Useful for off-chain simulation
-     *         and for `eth_call` previews.
-     *
-     *         Note: this view does NOT perform the
-     *         active-to-next tree promotion.  Promotion is a
-     *         state-mutating event triggered by a real
-     *         verification that consumes the last leaf of the
-     *         active tree.  The view therefore reads the active
-     *         tree as of the call time.
+     * @notice Non-mutating simulation of `verifyPqcWotsSignature`
+     *         against the caller's *current* active tree. Does not
+     *         perform next-tree promotion and does not consume the
+     *         leaf. Returns false instead of reverting.
      */
     function verifyPqcWotsSignatureView(
         bytes32 actionHash,
@@ -802,52 +940,181 @@ contract Obscura is
         uint256 leafIndex,
         bytes32[] calldata merkleProof
     ) external view returns (bool) {
-        bytes32 activeRoot = wotsActiveMerkleRoot[msg.sender];
-        if (activeRoot == bytes32(0)) return false;
-        if (leafIndex >= WOTS_TREE_LEAVES) return false;
-        if (wotsActiveLeavesUsed[msg.sender] >= WOTS_TREE_LEAVES) return false;
-        uint256 wordIndex = leafIndex >> 8;
-        uint256 bit = uint256(1) << (leafIndex & 255);
-        if (wotsActiveBitmap[msg.sender][wordIndex] & bit != 0) return false;
-        return PqcWotsPlus.verifyWotsBound(
-            actionHash, wotsSigma, wotsPk, wotsR, wotsK, activeRoot, merkleProof, leafIndex
+        WotsTree storage t = _activeTree[msg.sender];
+        bytes32 root = t.root;
+        if (root == bytes32(0)) return false;
+        uint256 leaves = uint256(1) << t.height;
+        if (t.leavesUsed >= leaves) return false;
+        if (leafIndex >= leaves) return false;
+        if (merkleProof.length != t.height) return false;
+        if (_wotsBitmap[msg.sender][t.epoch][leafIndex >> 8] & (uint256(1) << (leafIndex & 255)) != 0) return false;
+        return _checkWots(
+            actionHash,
+            WotsProof({
+                sigma: wotsSigma,
+                pk: wotsPk,
+                r: wotsR,
+                k: wotsK,
+                leafIndex: leafIndex,
+                merkleProof: merkleProof
+            }),
+            root,
+            false
         );
     }
 
-    // -----------------------------------------------------------------
-    //  Hybrid PQC verification
-    // -----------------------------------------------------------------
+    // =================================================================
+    //  PQC action hashes — exactly what the wallet must sign
+    // =================================================================
+    //
+    //  Every digest binds the chain id and this contract's address (so
+    //  a signature cannot be replayed on another chain or another
+    //  deployment), the acting account (so a signature observed in the
+    //  mempool cannot be reused by anyone else), the full action
+    //  parameters, and the account's `wotsNonces` counter.
+    // =================================================================
+
+    function transferActionHash(address from, address to, uint256 value) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(PQC_ACTION_TRANSFER, block.chainid, address(this), from, to, value, wotsNonces[from])
+        );
+    }
+
+    function exitActionHash(address from, uint256 tokenAmount, uint256 minDaiOut) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(PQC_ACTION_EXIT, block.chainid, address(this), from, tokenAmount, minDaiOut, wotsNonces[from])
+        );
+    }
+
+    function approveActionHash(address owner, address spender, uint256 value) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(PQC_ACTION_APPROVE, block.chainid, address(this), owner, spender, value, wotsNonces[owner])
+        );
+    }
+
+    function disableGuardActionHash(address account) public view returns (bytes32) {
+        return keccak256(abi.encode(PQC_ACTION_DISABLE_GUARD, block.chainid, address(this), account, wotsNonces[account]));
+    }
+
+    function rotateTreeActionHash(address account, bytes32 newRoot, uint8 height) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(PQC_ACTION_ROTATE_TREE, block.chainid, address(this), account, newRoot, height, wotsNonces[account])
+        );
+    }
+
+    function registerNextActionHash(address account, bytes32 newRoot, uint8 height) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                PQC_ACTION_REGISTER_NEXT, block.chainid, address(this), account, newRoot, height, wotsNonces[account]
+            )
+        );
+    }
+
+    function clearNextActionHash(address account) public view returns (bytes32) {
+        return keccak256(abi.encode(PQC_ACTION_CLEAR_NEXT, block.chainid, address(this), account, wotsNonces[account]));
+    }
+
+    // =================================================================
+    //  PQC guard
+    // =================================================================
 
     /**
-     * @notice Hybrid PQC verification combining a post-quantum
-     *         commitment, a *dual* classical secp256k1 signature,
-     *         EIP-712 domain separation, and a per-account replay
-     *         nonce.
+     * @notice Make a WOTS+ signature mandatory for every debit from
+     *         `msg.sender`: transfers, `transferFrom` spends of the
+     *         caller's balance, ERC-1363 calls, burns, and curve exits.
      *
-     *         The function:
-     *           1. Rejects unregistered signers, zero-key commitments,
-     *              zero signers, and an un-set PQ-verifier role.
-     *           2. Computes the EIP-712 typed-data digest over
-     *              (domain, signer, registeredKey, actionHash,
-     *              pqcNonce) using the same domain separator as
-     *              `ERC20Permit` (so off-chain
-     *              `eth_signTypedData_v4` works).
-     *           3. Recovers `signer` from `userSignature` and
-     *              requires exact equality with the `signer` parameter.
-     *           4. Recovers the PQ-verifier's address from
-     *              `verifierSignature` and requires exact equality
-     *              with the registered `pqVerifier` role.
-     *           5. Consumes the per-account `pqcNonce` to prevent
-     *              replay.
+     *         Requires an active tree with at least one unused leaf,
+     *         because disabling the guard is itself PQC-authorised.
      *
-     *         Both signatures are on the same digest, so an attacker
-     *         who breaks secp256k1 must compromise *two* independent
-     *         private keys (the user's and the verifier's) to forge
-     *         an authorization.  This is the documented cryptographic
-     *         improvement over the previous single-sig design.
+     *         IRREVERSIBLE WITHOUT THE WOTS+ SECRET KEYS. If the
+     *         account exhausts its tree with no `next` tree queued and
+     *         cannot produce a signature from the active tree, its
+     *         balance is permanently immobile. Wallets integrating
+     *         this feature must keep a `next` tree registered at all
+     *         times and must back up the WOTS+ seed with the same care
+     *         as the account's private key.
+     */
+    function enablePqcGuard() external {
+        if (pqcGuardEnabled[msg.sender]) revert PqcGuardAlreadyEnabled();
+        WotsTree storage t = _activeTree[msg.sender];
+        if (t.root == bytes32(0)) revert NoActiveTree();
+        if (t.leavesUsed >= (uint256(1) << t.height) && wotsNextMerkleRoot[msg.sender] == bytes32(0)) {
+            revert TreeExhaustedNoNextTree();
+        }
+        pqcGuardEnabled[msg.sender] = true;
+        emit PqcGuardEnabled(msg.sender, t.root);
+    }
+
+    /// @notice Turn the guard off. Requires a WOTS+ signature, so a
+    ///         compromised secp256k1 key cannot lift the protection.
+    function disablePqcGuard(WotsProof calldata proof) external {
+        if (!pqcGuardEnabled[msg.sender]) revert PqcGuardNotEnabled();
+        bytes32 actionHash = disableGuardActionHash(msg.sender);
+        _consumeWotsProof(msg.sender, actionHash, proof);
+        pqcGuardEnabled[msg.sender] = false;
+        emit PqcGuardDisabled(msg.sender);
+    }
+
+    function _armPqcAuth(address from, address to, uint256 value) private {
+        _pqcAuth = PqcAuth({armed: true, from: from, to: to, value: value});
+    }
+
+    function _disarmPqcAuth() private {
+        if (_pqcAuth.armed) delete _pqcAuth;
+    }
+
+    /**
+     * @notice Post-quantum authorised transfer. The only way to move
+     *         tokens out of a guarded account.
+     */
+    function pqcTransfer(address to, uint256 value, WotsProof calldata proof) external nonReentrant returns (bool) {
+        bytes32 actionHash = transferActionHash(msg.sender, to, value);
+        _consumeWotsProof(msg.sender, actionHash, proof);
+        _armPqcAuth(msg.sender, to, value);
+        _transfer(msg.sender, to, value);
+        _disarmPqcAuth();
+        return true;
+    }
+
+    /**
+     * @notice Post-quantum authorised allowance update. Approvals do
+     *         not move tokens — the guard already blocks the resulting
+     *         `transferFrom` — but a guarded account will usually want
+     *         its allowances under the same key, so the entry point is
+     *         provided for completeness.
+     */
+    function pqcApprove(address spender, uint256 value, WotsProof calldata proof) external returns (bool) {
+        bytes32 actionHash = approveActionHash(msg.sender, spender, value);
+        _consumeWotsProof(msg.sender, actionHash, proof);
+        _approve(msg.sender, spender, value);
+        return true;
+    }
+
+    // =================================================================
+    //  Hybrid dual-secp256k1 attestation
+    // =================================================================
+
+    /// @notice Register or rotate the caller's commitment to a
+    ///         serialised (Dilithium_PK, Ed25519_PK) pair.
+    function registerHybridPqcKey(bytes32 hybridPublicKeyHash) external {
+        if (hybridPublicKeyHash == bytes32(0)) revert EmptyKeyCommitment();
+        hybridPqcPublicKeys[msg.sender] = hybridPublicKeyHash;
+        uint256 rotation;
+        unchecked {
+            rotation = ++hybridPqcKeyRotationCount[msg.sender];
+        }
+        emit HybridPqcKeyRegistered(msg.sender, hybridPublicKeyHash, rotation);
+    }
+
+    /**
+     * @notice Verify a user signature and the registered verifier's
+     *         attestation over the same EIP-712 digest, then consume
+     *         the signer's `pqcNonces` entry.
      *
-     *         See `verifyHybridSignatureView` for a non-mutating
-     *         variant suitable for off-chain simulation.
+     *         Forging this requires two independent secp256k1 keys,
+     *         which is strictly better than one — but it is a
+     *         classical assumption. It is NOT post-quantum. Use
+     *         `pqcTransfer` / the PQC guard for that.
      */
     function verifyHybridSignature(
         address signer,
@@ -864,25 +1131,14 @@ contract Obscura is
         bytes32 structHash = keccak256(abi.encode(PQC_TYPEHASH, signer, registeredKey, actionHash, currentNonce));
         bytes32 digest = _hashTypedDataV4(structHash);
 
-        // (1) User's classical secp256k1 signature.
-        address recoveredUser = _recoverSecp256k1(digest, userSignature);
-        if (recoveredUser != signer) revert BadSignature();
-
-        // (2) Registered PQ-verifier's classical attestation.
-        address recoveredVerifier = _recoverSecp256k1(digest, verifierSignature);
-        if (recoveredVerifier != pqVerifier) revert BadSignature();
+        if (_recoverSecp256k1(digest, userSignature) != signer) revert BadSignature();
+        if (_recoverSecp256k1(digest, verifierSignature) != pqVerifier) revert BadSignature();
 
         emit HybridPqcVerified(signer, pqVerifier, actionHash, currentNonce);
         return true;
     }
 
-    /**
-     * @notice Read-only hybrid PQC verification that does NOT
-     *         consume the PQC nonce.  Intended for off-chain
-     *         simulation and for applications that want to validate
-     *         the signature without affecting the on-chain replay
-     *         counter.
-     */
+    /// @notice Non-mutating form of `verifyHybridSignature`.
     function verifyHybridSignatureView(
         address signer,
         bytes32 actionHash,
@@ -893,11 +1149,10 @@ contract Obscura is
         if (pqVerifier == address(0)) return false;
         bytes32 registeredKey = hybridPqcPublicKeys[signer];
         if (registeredKey == bytes32(0)) return false;
-        if (userSignature.length != 65) return false;
-        if (verifierSignature.length != 65) return false;
+        if (userSignature.length != 65 || verifierSignature.length != 65) return false;
 
-        uint256 currentNonce = pqcNonces[signer];
-        bytes32 structHash = keccak256(abi.encode(PQC_TYPEHASH, signer, registeredKey, actionHash, currentNonce));
+        bytes32 structHash =
+            keccak256(abi.encode(PQC_TYPEHASH, signer, registeredKey, actionHash, pqcNonces[signer]));
         bytes32 digest = _hashTypedDataV4(structHash);
 
         (address recoveredUser, ECDSA.RecoverError err1,) = digest.tryRecover(userSignature);
@@ -907,30 +1162,22 @@ contract Obscura is
         return true;
     }
 
-    /**
-     * @notice Bump the caller's PQC nonce; useful for off-chain
-     *         key-rotation flows that wish to invalidate outstanding
-     *         signatures.
-     */
+    /// @notice Invalidate every outstanding hybrid signature for the caller.
     function incrementPqcNonce() external {
         unchecked {
             pqcNonces[msg.sender] += 1;
         }
     }
 
-    /// @dev Inline ecrecover with secp256k1 half-order `s` check.
-    ///      Avoids the calldata-to-memory copy of OZ's
-    ///      `ECDSA.recover(bytes32, bytes memory)` and rejects
-    ///      secp256k1 s-malleability.  Reverts with explicit,
-    ///      named errors so that the calling function's revert
-    ///      reason is informative.
-    function _recoverSecp256k1(bytes32 digest, bytes calldata signature) internal pure returns (address) {
+    /// @dev `ecrecover` with the EIP-2 half-order `s` restriction, read
+    ///      straight from calldata to avoid a memory copy.
+    function _recoverSecp256k1(bytes32 digest, bytes calldata signature) private pure returns (address) {
         if (signature.length != 65) revert BadSignatureLength();
         bytes32 r;
         bytes32 s;
         uint8 v;
-        assembly {
-            r := calldataload(add(signature.offset, 0))
+        assembly ("memory-safe") {
+            r := calldataload(signature.offset)
             s := calldataload(add(signature.offset, 32))
             v := byte(0, calldataload(add(signature.offset, 64)))
         }
@@ -942,161 +1189,138 @@ contract Obscura is
         return recovered;
     }
 
-    // -----------------------------------------------------------------
-    //  ERC-165 (required by IERC1363)
-    // -----------------------------------------------------------------
+    // =================================================================
+    //  PQ-verifier role rotation (7-day time lock)
+    // =================================================================
+
+    function setPqVerifier(address newVerifier) external {
+        if (msg.sender != pqVerifier) revert NotPqVerifier();
+        if (newVerifier == address(0)) revert ZeroVerifier();
+        if (newVerifier == pqVerifier) revert SameVerifier();
+        if (pendingPqVerifier != address(0)) revert RotationAlreadyPending();
+        pendingPqVerifier = newVerifier;
+        unchecked {
+            pqVerifierEffectiveTime = block.timestamp + PQ_VERIFIER_TIMELOCK;
+        }
+        emit PqVerifierQueued(pqVerifier, newVerifier, pqVerifierEffectiveTime);
+    }
+
+    function acceptPqVerifier() external {
+        if (pendingPqVerifier == address(0)) revert NoRotationPending();
+        if (block.timestamp < pqVerifierEffectiveTime) revert RotationNotYetDue();
+        address previous = pqVerifier;
+        address newV = pendingPqVerifier;
+        pqVerifier = newV;
+        delete pendingPqVerifier;
+        delete pqVerifierEffectiveTime;
+        emit PqVerifierRotated(previous, newV);
+    }
+
+    function cancelPqVerifierRotation() external {
+        if (msg.sender != pqVerifier) revert NotPqVerifier();
+        if (pendingPqVerifier == address(0)) revert NoRotationPending();
+        address cancelled = pendingPqVerifier;
+        delete pendingPqVerifier;
+        delete pqVerifierEffectiveTime;
+        emit PqVerifierRotationCancelled(pqVerifier, cancelled);
+    }
+
+    // =================================================================
+    //  ERC-165
+    // =================================================================
 
     function supportsInterface(bytes4 interfaceId) public view virtual override(ERC165, IERC165) returns (bool) {
-        return interfaceId == type(IERC1363).interfaceId || interfaceId == type(IERC1363Receiver).interfaceId
+        return interfaceId == type(IERC20).interfaceId || interfaceId == type(IERC20Metadata).interfaceId
+            || interfaceId == type(IERC20Permit).interfaceId || interfaceId == type(IVotes).interfaceId
+            || interfaceId == type(IERC1363).interfaceId || interfaceId == type(IERC1363Receiver).interfaceId
             || interfaceId == type(IERC1363Spender).interfaceId || super.supportsInterface(interfaceId);
     }
 
-    /// @dev Resolves a C3 diamond between `ERC20Capped._update` and
-    ///      the base `ERC20._update` brought in through
-    ///      `ERC20Permit` (which independently extends `ERC20`).
-    ///
-    ///      C3 linearization, most-derived first:
-    ///          Obscura -> ERC20Capped -> ERC20Permit ->
-    ///          ReentrancyGuard -> ERC165 -> ERC20 -> ... -> IERC20
-    ///      The `override(ERC20Capped, ERC20)` is the explicit
-    ///      resolution; `super._update` from `Obscura._update`
-    ///      resolves to `ERC20Capped._update` (next in linearization).
-    ///      That call in turn calls its own `super._update`, which
-    ///      resolves to `ERC20._update`.  Therefore every mint flows
-    ///      through:
-    ///          Obscura._update
-    ///            -> ERC20Capped._update
-    ///               -> ERC20._update (updates _totalSupply /
-    ///                  _balances, emits Transfer)
-    ///            -> ERC20Capped's cap check (reverts on
-    ///               totalSupply > cap when from == address(0))
-    ///      The cap check is therefore structurally enforced on
-    ///      every mint, including the constructor's initial mint
-    ///      and every `buyWithDAI` mint.  See AUDIT_REPORT.md for
-    ///      the targeted negative tests that confirm the cap is
-    ///      never bypassed.
-    function _update(address from, address to, uint256 value) internal virtual override(ERC20Capped, ERC20) {
-        super._update(from, to, value);
-    }
+    // =================================================================
+    //  ERC-1363 — one-transaction deposits into a DAO vault
+    //
+    //  Each of these performs the ERC-20 movement first and only then
+    //  calls the counterparty, so the callback observes final balances.
+    //  All six are `nonReentrant`: the callback is untrusted code and
+    //  must not be able to re-enter the curve or another 1363 call
+    //  mid-flight.
+    // =================================================================
 
-    // -----------------------------------------------------------------
-    //  ERC-1363: transferAndCall / approveAndCall
-    // -----------------------------------------------------------------
-
-    function transferAndCall(address to, uint256 value) external returns (bool) {
-        transfer(to, value);
-        _checkOnTransferReceived(msg.sender, msg.sender, to, value);
+    function transferAndCall(address to, uint256 value) external nonReentrant returns (bool) {
+        _transfer(msg.sender, to, value);
+        _checkOnTransferReceived(msg.sender, msg.sender, to, value, "");
         return true;
     }
 
-    function transferAndCall(address to, uint256 value, bytes calldata data) external returns (bool) {
-        transfer(to, value);
+    function transferAndCall(address to, uint256 value, bytes calldata data) external nonReentrant returns (bool) {
+        _transfer(msg.sender, to, value);
         _checkOnTransferReceived(msg.sender, msg.sender, to, value, data);
         return true;
     }
 
-    function transferFromAndCall(address from, address to, uint256 value) external returns (bool) {
-        transferFrom(from, to, value);
-        _checkOnTransferReceived(msg.sender, from, to, value);
+    function transferFromAndCall(address from, address to, uint256 value) external nonReentrant returns (bool) {
+        _spendAllowance(from, msg.sender, value);
+        _transfer(from, to, value);
+        _checkOnTransferReceived(msg.sender, from, to, value, "");
         return true;
     }
 
-    function transferFromAndCall(address from, address to, uint256 value, bytes calldata data) external returns (bool) {
-        transferFrom(from, to, value);
+    function transferFromAndCall(address from, address to, uint256 value, bytes calldata data)
+        external
+        nonReentrant
+        returns (bool)
+    {
+        _spendAllowance(from, msg.sender, value);
+        _transfer(from, to, value);
         _checkOnTransferReceived(msg.sender, from, to, value, data);
         return true;
     }
 
-    function approveAndCall(address spender, uint256 value) external returns (bool) {
-        approve(spender, value);
-        _checkOnApprovalReceived(msg.sender, spender, value);
+    function approveAndCall(address spender, uint256 value) external nonReentrant returns (bool) {
+        _approve(msg.sender, spender, value);
+        _checkOnApprovalReceived(msg.sender, spender, value, "");
         return true;
     }
 
-    function approveAndCall(address spender, uint256 value, bytes calldata data) external returns (bool) {
-        approve(spender, value);
+    function approveAndCall(address spender, uint256 value, bytes calldata data)
+        external
+        nonReentrant
+        returns (bool)
+    {
+        _approve(msg.sender, spender, value);
         _checkOnApprovalReceived(msg.sender, spender, value, data);
         return true;
     }
 
-    function _checkOnTransferReceived(address operator, address from, address to, uint256 value) private {
-        if (to.code.length > 0) {
-            try IERC1363Receiver(to).onTransferReceived(operator, from, value, "") returns (bytes4 retval) {
-                require(retval == IERC1363Receiver.onTransferReceived.selector, "Obscura: ERC1363 bad retval");
-            } catch (bytes memory reason) {
-                if (reason.length == 0) {
-                    revert("Obscura: ERC1363 receiver not implemented");
-                } else {
-                    assembly {
-                        revert(add(32, reason), mload(reason))
-                    }
-                }
+    function _checkOnTransferReceived(address operator, address from, address to, uint256 value, bytes memory data)
+        private
+    {
+        if (to.code.length == 0) return;
+        try IERC1363Receiver(to).onTransferReceived(operator, from, value, data) returns (bytes4 retval) {
+            if (retval != IERC1363Receiver.onTransferReceived.selector) revert BadErc1363Return();
+        } catch (bytes memory reason) {
+            if (reason.length == 0) revert Erc1363ReceiverNotImplemented();
+            assembly ("memory-safe") {
+                revert(add(32, reason), mload(reason))
             }
         }
     }
 
-    function _checkOnTransferReceived(
-        address operator,
-        address from,
-        address to,
-        uint256 value,
-        bytes calldata data
-    ) private {
-        if (to.code.length > 0) {
-            try IERC1363Receiver(to).onTransferReceived(operator, from, value, data) returns (bytes4 retval) {
-                require(retval == IERC1363Receiver.onTransferReceived.selector, "Obscura: ERC1363 bad retval");
-            } catch (bytes memory reason) {
-                if (reason.length == 0) {
-                    revert("Obscura: ERC1363 receiver not implemented");
-                } else {
-                    assembly {
-                        revert(add(32, reason), mload(reason))
-                    }
-                }
+    function _checkOnApprovalReceived(address owner, address spender, uint256 value, bytes memory data) private {
+        if (spender.code.length == 0) return;
+        try IERC1363Spender(spender).onApprovalReceived(owner, value, data) returns (bytes4 retval) {
+            if (retval != IERC1363Spender.onApprovalReceived.selector) revert BadErc1363Return();
+        } catch (bytes memory reason) {
+            if (reason.length == 0) revert Erc1363SpenderNotImplemented();
+            assembly ("memory-safe") {
+                revert(add(32, reason), mload(reason))
             }
         }
     }
 
-    function _checkOnApprovalReceived(address from, address spender, uint256 value) private {
-        if (spender.code.length > 0) {
-            try IERC1363Spender(spender).onApprovalReceived(from, value, "") returns (bytes4 retval) {
-                require(retval == IERC1363Spender.onApprovalReceived.selector, "Obscura: ERC1363 bad retval");
-            } catch (bytes memory reason) {
-                if (reason.length == 0) {
-                    revert("Obscura: ERC1363 spender not implemented");
-                } else {
-                    assembly {
-                        revert(add(32, reason), mload(reason))
-                    }
-                }
-            }
-        }
-    }
-
-    function _checkOnApprovalReceived(
-        address from,
-        address spender,
-        uint256 value,
-        bytes calldata data
-    ) private {
-        if (spender.code.length > 0) {
-            try IERC1363Spender(spender).onApprovalReceived(from, value, data) returns (bytes4 retval) {
-                require(retval == IERC1363Spender.onApprovalReceived.selector, "Obscura: ERC1363 bad retval");
-            } catch (bytes memory reason) {
-                if (reason.length == 0) {
-                    revert("Obscura: ERC1363 spender not implemented");
-                } else {
-                    assembly {
-                        revert(add(32, reason), mload(reason))
-                    }
-                }
-            }
-        }
-    }
-
-    // ERC-1363 Receiver / Spender hooks: this contract itself is not
-    // a meaningful receiver or spender of OBS, but the interface
-    // requires the methods to exist for ERC-165 completeness.
+    /// @dev ERC-1363 receiver/spender hooks. The token itself is never
+    ///      a meaningful recipient of OBS; the methods exist so the
+    ///      advertised ERC-165 interfaces are honest.
     function onTransferReceived(address, address, uint256, bytes calldata) external pure override returns (bytes4) {
         return IERC1363Receiver.onTransferReceived.selector;
     }
@@ -1105,74 +1329,147 @@ contract Obscura is
         return IERC1363Spender.onApprovalReceived.selector;
     }
 
-    // -----------------------------------------------------------------
-    //  Bonding curve: pricing
-    // -----------------------------------------------------------------
+    // =================================================================
+    //  Bonding curve — pricing
+    // =================================================================
 
-    /// @notice DAI cost (in DAI-wei) to mint `tokenAmount` raw OBS-wei.
+    /// @notice DAI-wei required to mint `tokenAmount` OBS-wei right now.
+    ///         Reverts if the purchase would breach the 1 T cap.
     function getCostForTokens(uint256 tokenAmount) public view returns (uint256) {
         uint256 currentSupply = totalSupply();
-        if (currentSupply + tokenAmount > MAX_SUPPLY) {
-            revert("Obscura: Exceeds max supply limit");
-        }
-
-        uint256 startPrice = BASE_PRICE + ((currentSupply * SLOPE) / 1e18);
-        uint256 endPrice = BASE_PRICE + (((currentSupply + tokenAmount) * SLOPE) / 1e18);
-
-        uint256 averagePrice = (startPrice + endPrice) / 2;
-        return (tokenAmount * averagePrice) / 1e18;
+        if (currentSupply + tokenAmount > MAX_SUPPLY) revert ExceedsMaxSupply();
+        return _integral(currentSupply, currentSupply + tokenAmount, tokenAmount);
     }
 
-    /// @notice DAI return (in DAI-wei) for burning `tokenAmount` raw OBS-wei.
+    /// @notice DAI-wei returned for burning `tokenAmount` OBS-wei right now.
     function getReturnForTokens(uint256 tokenAmount) public view returns (uint256) {
         uint256 currentSupply = totalSupply();
-        if (tokenAmount == 0) revert("Obscura: Amount must be greater than 0");
-        if (tokenAmount > currentSupply) revert("Obscura: Cannot exceed circulating supply");
-
-        uint256 startPrice = BASE_PRICE + ((currentSupply * SLOPE) / 1e18);
-        uint256 endPrice = BASE_PRICE + (((currentSupply - tokenAmount) * SLOPE) / 1e18);
-
-        uint256 averagePrice = (startPrice + endPrice) / 2;
-        return (tokenAmount * averagePrice) / 1e18;
+        if (tokenAmount == 0) revert ZeroAmount();
+        if (tokenAmount > currentSupply) revert ExceedsCirculatingSupply();
+        return _integral(currentSupply - tokenAmount, currentSupply, tokenAmount);
     }
 
-    // -----------------------------------------------------------------
-    //  Bonding curve: buy / exit
-    // -----------------------------------------------------------------
+    /// @dev Trapezoidal integral of the affine price curve over
+    ///      [`lo`, `hi`], which for an affine function is exact.
+    function _integral(uint256 lo, uint256 hi, uint256 amount) private pure returns (uint256) {
+        uint256 loPrice = BASE_PRICE + ((lo * SLOPE) / 1e18);
+        uint256 hiPrice = BASE_PRICE + ((hi * SLOPE) / 1e18);
+        return (amount * ((loPrice + hiPrice) / 2)) / 1e18;
+    }
 
-    /// @notice Buy `tokenAmount` raw OBS-wei with DAI at the current
-    ///         bonding-curve price.
+    /// @notice Non-reverting quote for a buy. `ok` is false when the
+    ///         purchase would exceed the cap, so a UI can grey out the
+    ///         button instead of catching a revert.
+    function quoteBuy(uint256 tokenAmount) external view returns (bool ok, uint256 daiCost) {
+        uint256 currentSupply = totalSupply();
+        if (tokenAmount == 0 || currentSupply + tokenAmount > MAX_SUPPLY) return (false, 0);
+        return (true, _integral(currentSupply, currentSupply + tokenAmount, tokenAmount));
+    }
+
+    /// @notice Non-reverting quote for an exit. `ok` is false when the
+    ///         amount exceeds circulating supply or the DAI reserve
+    ///         cannot cover the payout.
+    function quoteExit(uint256 tokenAmount) external view returns (bool ok, uint256 daiReturn) {
+        uint256 currentSupply = totalSupply();
+        if (tokenAmount == 0 || tokenAmount > currentSupply) return (false, 0);
+        uint256 out = _integral(currentSupply - tokenAmount, currentSupply, tokenAmount);
+        return (out <= daiReserve(), out);
+    }
+
+    /// @notice Current marginal price of one whole OBS, in DAI-wei.
+    function currentPrice() external view returns (uint256) {
+        return BASE_PRICE + ((totalSupply() * SLOPE) / 1e18);
+    }
+
+    // =================================================================
+    //  Bonding curve — buy / exit
+    // =================================================================
+
+    /**
+     * @notice Buy `tokenAmount` OBS-wei with DAI, refusing to pay more
+     *         than `maxDaiCost`. Because the price rises with supply,
+     *         a buy that lands behind another buy costs more than it
+     *         was quoted; `maxDaiCost` is the caller's protection
+     *         against that and against deliberate sandwiching.
+     */
+    function buyWithDAI(uint256 tokenAmount, uint256 maxDaiCost) public nonReentrant {
+        _buy(tokenAmount, maxDaiCost);
+    }
+
+    /**
+     * @notice Unbounded-price convenience overload: accepts whatever
+     *         the curve costs at execution time. Prefer the two-argument
+     *         form in production integrations.
+     */
     function buyWithDAI(uint256 tokenAmount) external nonReentrant {
-        if (tokenAmount == 0) revert("Obscura: Amount must be greater than 0");
-        if (tokenAmount > type(uint128).max) revert("Obscura: tokenAmount too large");
-        if (totalSupply() + tokenAmount > MAX_SUPPLY) revert("Obscura: Exceeds max supply limit");
+        _buy(tokenAmount, type(uint256).max);
+    }
+
+    function _buy(uint256 tokenAmount, uint256 maxDaiCost) private {
+        if (tokenAmount == 0) revert ZeroAmount();
+        if (tokenAmount > type(uint128).max) revert AmountTooLarge();
+        if (totalSupply() + tokenAmount > MAX_SUPPLY) revert ExceedsMaxSupply();
 
         uint256 daiCost = getCostForTokens(tokenAmount);
+        if (daiCost > maxDaiCost) revert SlippageExceeded(daiCost, maxDaiCost);
 
         IERC20(ARBITRUM_DAI).safeTransferFrom(msg.sender, address(this), daiCost);
 
         _mint(msg.sender, tokenAmount);
         unchecked {
-            totalMinted += tokenAmount;
+            totalDaiCollected += daiCost;
         }
         emit TokensPurchased(msg.sender, daiCost, tokenAmount);
     }
 
-    /// @notice Sell `tokenAmount` raw OBS-wei back to the curve in
-    ///         exchange for DAI sourced from this contract's reserve.
+    /**
+     * @notice Burn `tokenAmount` OBS-wei back into the curve for DAI,
+     *         refusing to accept less than `minDaiOut`.
+     *
+     *         The payout is capped by this contract's DAI reserve; see
+     *         the solvency disclosure in the contract NatSpec. Guarded
+     *         accounts must use `pqcExitToDAI`.
+     */
+    function exitToDAI(uint256 tokenAmount, uint256 minDaiOut) public nonReentrant {
+        _exit(tokenAmount, minDaiOut);
+    }
+
+    /// @notice Slippage-free convenience overload of `exitToDAI`.
     function exitToDAI(uint256 tokenAmount) external nonReentrant {
-        if (tokenAmount == 0) revert("Obscura: Amount must be greater than 0");
-        if (balanceOf(msg.sender) < tokenAmount) revert("Obscura: Insufficient token balance");
+        _exit(tokenAmount, 0);
+    }
+
+    /// @notice Post-quantum authorised exit, for accounts with the
+    ///         PQC guard enabled.
+    function pqcExitToDAI(uint256 tokenAmount, uint256 minDaiOut, WotsProof calldata proof) external nonReentrant {
+        bytes32 actionHash = exitActionHash(msg.sender, tokenAmount, minDaiOut);
+        _consumeWotsProof(msg.sender, actionHash, proof);
+        _armPqcAuth(msg.sender, address(0), tokenAmount);
+        _exit(tokenAmount, minDaiOut);
+        _disarmPqcAuth();
+    }
+
+    function _exit(uint256 tokenAmount, uint256 minDaiOut) private {
+        if (tokenAmount == 0) revert ZeroAmount();
+        if (balanceOf(msg.sender) < tokenAmount) revert InsufficientBalance();
 
         uint256 daiPayout = getReturnForTokens(tokenAmount);
+        if (daiPayout < minDaiOut) revert SlippageExceeded(daiPayout, minDaiOut);
+        if (daiReserve() < daiPayout) revert InsufficientReserve();
 
-        if (IERC20(ARBITRUM_DAI).balanceOf(address(this)) < daiPayout) {
-            revert("Obscura: Insufficient DAI reserve");
-        }
-
+        // Burn first, pay second: the token supply is reduced before
+        // any external call, so a hostile DAI implementation cannot
+        // re-enter and exit twice against the same balance. The
+        // `nonReentrant` modifier is the primary defence; this
+        // ordering is the backstop.
         _burn(msg.sender, tokenAmount);
+
         unchecked {
-            totalBurned += tokenAmount;
+            totalExited += tokenAmount;
+            exitCount += 1;
+            totalDaiPaidOut += daiPayout;
+            exitedOf[msg.sender] += tokenAmount;
+            exitCountOf[msg.sender] += 1;
         }
 
         IERC20(ARBITRUM_DAI).safeTransfer(msg.sender, daiPayout);

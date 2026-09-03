@@ -1043,14 +1043,14 @@ contract ObscuraTest is Test {
     function testEIP1363_008_ReceiverNoRevertDataFails() public {
         NoDataERC1363Receiver recv = new NoDataERC1363Receiver();
         vm.prank(recipient);
-        vm.expectRevert(bytes("Obscura: ERC1363 receiver not implemented"));
+        vm.expectRevert(Obscura.Erc1363ReceiverNotImplemented.selector);
         obscura.transferAndCall(address(recv), 100 * 1e18, hex"");
     }
 
     function testEIP1363_009_ReceiverBadReturnValueFails() public {
         BadReturnERC1363Receiver recv = new BadReturnERC1363Receiver();
         vm.prank(recipient);
-        vm.expectRevert(bytes("Obscura: ERC1363 bad retval"));
+        vm.expectRevert(Obscura.BadErc1363Return.selector);
         obscura.transferAndCall(address(recv), 100 * 1e18, hex"");
     }
 
@@ -1577,4 +1577,309 @@ contract RevertingERC1363Spender is IERC1363Spender {
 
 contract ObscuraWithVerifier is Obscura {
     constructor(address _verifier) Obscura(_verifier) {}
+}
+
+// ---------------------------------------------------------------------------
+//  Post-audit additions: slippage bounds, ERC20Burnable, ERC20Votes,
+//  the exit/burn counters, and the non-reverting quote views.
+// ---------------------------------------------------------------------------
+
+contract ObscuraHardeningTest is Test {
+    Obscura public obscura;
+    MockDAI public dai;
+
+    address internal constant ARB_DAI = 0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1;
+    address internal recipient = 0xBe53702c6f57aF155410f883f38f92414d39E3d5;
+    address internal alice = address(0xA11CE);
+    address internal bob = address(0xB0B);
+
+    function setUp() public {
+        MockDAI impl = new MockDAI();
+        vm.etch(ARB_DAI, address(impl).code);
+        dai = MockDAI(ARB_DAI);
+        obscura = new Obscura(address(0));
+        dai.mint(alice, 100_000_000 ether);
+        dai.mint(bob, 100_000_000 ether);
+    }
+
+    function _buy(address who, uint256 amount) internal returns (uint256 cost) {
+        cost = obscura.getCostForTokens(amount);
+        vm.startPrank(who);
+        dai.approve(address(obscura), cost);
+        obscura.buyWithDAI(amount, cost);
+        vm.stopPrank();
+    }
+
+    // =================================================================
+    //  Slippage
+    // =================================================================
+
+    /// @dev The curve price rises with supply, so a buy that lands
+    ///      behind someone else's buy costs more than it was quoted.
+    ///      Without a bound the victim silently overpays; with one the
+    ///      transaction reverts.
+    function testSLIP001_BuyRevertsWhenPriceMovesAgainstCaller() public {
+        uint256 amount = 1_000_000 ether;
+        uint256 quoted = obscura.getCostForTokens(amount);
+
+        // A front-runner buys first, pushing the price up.
+        _buy(bob, 500_000_000 ether);
+
+        uint256 nowCost = obscura.getCostForTokens(amount);
+        assertGt(nowCost, quoted, "price should have moved up");
+
+        vm.startPrank(alice);
+        dai.approve(address(obscura), type(uint256).max);
+        vm.expectRevert(abi.encodeWithSelector(Obscura.SlippageExceeded.selector, nowCost, quoted));
+        obscura.buyWithDAI(amount, quoted);
+        vm.stopPrank();
+    }
+
+    function testSLIP002_BuySucceedsWithinBound() public {
+        uint256 amount = 1_000 ether;
+        uint256 cost = obscura.getCostForTokens(amount);
+        vm.startPrank(alice);
+        dai.approve(address(obscura), cost);
+        obscura.buyWithDAI(amount, cost);
+        vm.stopPrank();
+        assertEq(obscura.balanceOf(alice), amount);
+    }
+
+    function testSLIP003_ExitRevertsBelowMinOut() public {
+        _buy(alice, 1_000_000 ether);
+        dai.mint(address(obscura), 10_000_000_000 ether);
+
+        uint256 payout = obscura.getReturnForTokens(1_000 ether);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(Obscura.SlippageExceeded.selector, payout, payout + 1));
+        obscura.exitToDAI(1_000 ether, payout + 1);
+
+        vm.prank(alice);
+        obscura.exitToDAI(1_000 ether, payout);
+        assertEq(obscura.totalExited(), 1_000 ether);
+    }
+
+    /// @dev A round trip through the curve at unchanged supply is
+    ///      value-neutral: the buy and the exit integrate the same
+    ///      affine segment, so there is no round-trip arbitrage.
+    function testSLIP004_RoundTripIsValueNeutral() public {
+        uint256 amount = 250_000 ether;
+        uint256 cost = _buy(alice, amount);
+        uint256 back = obscura.getReturnForTokens(amount);
+        assertEq(back, cost, "buy and exit must integrate the same interval");
+    }
+
+    // =================================================================
+    //  ERC20Burnable + counters
+    // =================================================================
+
+    function testBURNABLE001_BurnUpdatesCounters() public {
+        _buy(alice, 10_000 ether);
+        uint256 mintedBefore = obscura.totalMinted();
+
+        vm.prank(alice);
+        obscura.burn(4_000 ether);
+
+        assertEq(obscura.totalBurned(), 4_000 ether);
+        assertEq(obscura.totalExited(), 0, "a plain burn is not a curve exit");
+        assertEq(obscura.exitCount(), 0);
+        assertEq(obscura.totalMinted(), mintedBefore);
+        assertEq(obscura.totalMinted() - obscura.totalBurned(), obscura.totalSupply());
+    }
+
+    function testBURNABLE002_BurnFrom() public {
+        _buy(alice, 10_000 ether);
+        vm.prank(alice);
+        obscura.approve(bob, 3_000 ether);
+        vm.prank(bob);
+        obscura.burnFrom(alice, 3_000 ether);
+        assertEq(obscura.balanceOf(alice), 7_000 ether);
+        assertEq(obscura.totalBurned(), 3_000 ether);
+    }
+
+    /// @dev The invariant that makes the UI counters trustworthy.
+    function testCOUNT001_SupplyInvariantHoldsAcrossEveryPath() public {
+        _buy(alice, 100_000 ether);
+        _buy(bob, 50_000 ether);
+        dai.mint(address(obscura), 10_000_000_000 ether);
+
+        vm.prank(alice);
+        obscura.burn(1_000 ether);
+        vm.prank(bob);
+        obscura.exitToDAI(2_000 ether, 0);
+        vm.prank(alice);
+        obscura.exitToDAI(3_000 ether, 0);
+
+        assertEq(obscura.totalMinted() - obscura.totalBurned(), obscura.totalSupply());
+        assertEq(obscura.totalBurned(), 6_000 ether);
+        assertEq(obscura.totalExited(), 5_000 ether);
+        assertEq(obscura.exitCount(), 2);
+        assertEq(obscura.exitedOf(alice), 3_000 ether);
+        assertEq(obscura.exitCountOf(alice), 1);
+        assertEq(obscura.exitedOf(bob), 2_000 ether);
+    }
+
+    function testCOUNT002_ExitStatsMatchesIndividualCounters() public {
+        _buy(alice, 100_000 ether);
+        dai.mint(address(obscura), 10_000_000_000 ether);
+        vm.prank(alice);
+        obscura.exitToDAI(10_000 ether, 0);
+
+        (
+            uint256 burned,
+            uint256 exitedViaCurve,
+            uint256 exits,
+            uint256 daiPaidOut,
+            uint256 circulating,
+            uint256 minted,
+            uint256 burnedBps,
+            uint256 reserve
+        ) = obscura.exitStats();
+
+        assertEq(burned, obscura.totalBurned());
+        assertEq(exitedViaCurve, obscura.totalExited());
+        assertEq(exits, obscura.exitCount());
+        assertEq(daiPaidOut, obscura.totalDaiPaidOut());
+        assertEq(circulating, obscura.totalSupply());
+        assertEq(minted, obscura.totalMinted());
+        assertEq(burnedBps, obscura.burnedRatioBps());
+        assertEq(reserve, obscura.daiReserve());
+        assertGt(daiPaidOut, 0);
+    }
+
+    function testCOUNT003_RemainingMintableTracksCap() public {
+        assertEq(obscura.remainingMintable(), obscura.MAX_SUPPLY() - obscura.INITIAL_MINT());
+        _buy(alice, 1_000 ether);
+        assertEq(obscura.remainingMintable(), obscura.MAX_SUPPLY() - obscura.totalSupply());
+    }
+
+    // =================================================================
+    //  Quote views
+    // =================================================================
+
+    function testQUOTE001_BuyQuoteMatchesCostAndFailsClosedAtCap() public {
+        (bool ok, uint256 cost) = obscura.quoteBuy(1_000 ether);
+        assertTrue(ok);
+        assertEq(cost, obscura.getCostForTokens(1_000 ether));
+
+        (ok, cost) = obscura.quoteBuy(obscura.MAX_SUPPLY());
+        assertFalse(ok, "must not quote past the cap");
+        assertEq(cost, 0);
+
+        (ok, cost) = obscura.quoteBuy(0);
+        assertFalse(ok);
+    }
+
+    function testQUOTE002_ExitQuoteReflectsReserve() public {
+        _buy(alice, 100_000 ether);
+        (bool ok, uint256 out) = obscura.quoteExit(100_000 ether);
+        assertTrue(ok, "reserve covers the holder's own deposit");
+        assertEq(out, obscura.getReturnForTokens(100_000 ether));
+
+        // The 100 B initial allocation has no DAI behind it.
+        (ok, out) = obscura.quoteExit(obscura.INITIAL_MINT());
+        assertFalse(ok, "reserve cannot cover the un-backed allocation");
+        assertGt(out, 0);
+    }
+
+    function testQUOTE003_ReserveBackingRatioIsTransparent() public {
+        // Before any buy the reserve is empty against a large notional
+        // liability — exactly the disclosure this view exists to make.
+        assertEq(obscura.daiReserve(), 0);
+        assertEq(obscura.reserveBackingRatioBps(), 0);
+        assertGt(obscura.curveLiabilities(), 0);
+
+        dai.mint(alice, 100_000_000 ether);
+        _buy(alice, 20_000_000 ether);
+
+        uint256 ratio = obscura.reserveBackingRatioBps();
+        assertGt(ratio, 0);
+        // Nowhere near 100%: the 100 B initial allocation is un-backed.
+        assertLt(ratio, 10_000);
+        assertLt(obscura.daiReserve(), obscura.curveLiabilities());
+    }
+
+    function testQUOTE004_CurrentPriceTracksSupply() public {
+        uint256 p0 = obscura.currentPrice();
+        assertEq(p0, obscura.BASE_PRICE() + (obscura.totalSupply() * obscura.SLOPE()) / 1e18);
+        _buy(alice, 1_000_000 ether);
+        assertGt(obscura.currentPrice(), p0);
+    }
+
+    // =================================================================
+    //  ERC20Votes — what a future DAO actually needs
+    // =================================================================
+
+    function testVOTES001_DelegationTracksBalance() public {
+        _buy(alice, 100_000 ether);
+        assertEq(obscura.getVotes(alice), 0, "votes require an explicit delegation");
+
+        vm.prank(alice);
+        obscura.delegate(alice);
+        assertEq(obscura.getVotes(alice), 100_000 ether);
+
+        vm.prank(alice);
+        obscura.transfer(bob, 40_000 ether);
+        assertEq(obscura.getVotes(alice), 60_000 ether);
+    }
+
+    function testVOTES002_PastVotesAreCheckpointed() public {
+        _buy(alice, 100_000 ether);
+        vm.prank(alice);
+        obscura.delegate(alice);
+
+        vm.warp(1_000_000);
+        vm.prank(alice);
+        obscura.transfer(bob, 100_000 ether);
+
+        vm.warp(2_000_000);
+        assertEq(obscura.clock(), uint48(2_000_000));
+        assertEq(obscura.getPastVotes(alice, 999_999), 100_000 ether);
+        assertEq(obscura.getPastVotes(alice, 1_500_000), 0);
+    }
+
+    /// @dev Arbitrum's `block.number` mirrors an L1 estimate and is a
+    ///      poor governance clock; the token reports timestamps.
+    function testVOTES003_ClockIsTimestampBased() public view {
+        assertEq(obscura.clock(), uint48(block.timestamp));
+        assertEq(obscura.CLOCK_MODE(), "mode=timestamp");
+    }
+
+    function testVOTES004_DelegationSurvivesBurn() public {
+        _buy(alice, 100_000 ether);
+        vm.prank(alice);
+        obscura.delegate(alice);
+        vm.prank(alice);
+        obscura.burn(30_000 ether);
+        assertEq(obscura.getVotes(alice), 70_000 ether);
+    }
+
+    // =================================================================
+    //  ERC-165
+    // =================================================================
+
+    function testERC165_AdvertisesTheFullTokenSurface() public view {
+        assertTrue(obscura.supportsInterface(type(IERC165).interfaceId));
+        assertTrue(obscura.supportsInterface(type(IERC20).interfaceId));
+        assertTrue(obscura.supportsInterface(type(IERC1363).interfaceId));
+        assertTrue(obscura.supportsInterface(type(IERC1363Receiver).interfaceId));
+        assertTrue(obscura.supportsInterface(type(IERC1363Spender).interfaceId));
+        assertFalse(obscura.supportsInterface(0xffffffff));
+    }
+
+    // =================================================================
+    //  Supply constants
+    // =================================================================
+
+    function testSUPPLY001_ConstantsAreAsSpecified() public view {
+        assertEq(obscura.MAX_SUPPLY(), 1_000_000_000_000 ether);
+        assertEq(obscura.INITIAL_MINT(), 100_000_000_000 ether);
+        assertEq(obscura.RECIPIENT(), 0xBe53702c6f57aF155410f883f38f92414d39E3d5);
+        assertEq(obscura.cap(), obscura.MAX_SUPPLY());
+        assertEq(obscura.balanceOf(obscura.RECIPIENT()), obscura.INITIAL_MINT());
+        assertEq(obscura.totalSupply(), obscura.INITIAL_MINT());
+        assertEq(obscura.decimals(), 18);
+        assertEq(obscura.name(), "Obscura");
+        assertEq(obscura.symbol(), "OBS");
+    }
 }

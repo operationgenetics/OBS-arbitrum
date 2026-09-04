@@ -20,6 +20,7 @@ import {IERC165} from "@openzeppelin/contracts/interfaces/IERC165.sol";
 import {IVotes} from "@openzeppelin/contracts/governance/utils/IVotes.sol";
 import {ERC165} from "@openzeppelin/contracts/utils/introspection/ERC165.sol";
 import {PqcWotsPlus} from "./PqcWotsPlus.sol";
+import {PqcWotsVerifier} from "./PqcWotsVerifier.sol";
 
 /**
  * @title  Obscura Protocol (OBS) — Arbitrum One
@@ -140,15 +141,20 @@ contract Obscura is
     // =================================================================
     //  Linear bonding curve
     //
-    //  Price of one raw OBS-wei at supply s, in DAI-wei:
+    //  Price of one *whole* OBS at supply s (s in OBS-wei), in DAI-wei:
     //      P(s) = BASE_PRICE + (s * SLOPE) / 1e18
     //
-    //  Cost of minting `a` OBS-wei starting from supply `s` is the
-    //  exact integral of P over [s, s + a]; because P is affine the
-    //  trapezoid ((P(s) + P(s+a)) / 2) * a is exactly that integral.
-    //  The same expression evaluated over [s - a, s] is the exit
-    //  return, so a buy immediately followed by an exit of the same
-    //  size is value-neutral (no round-trip arbitrage, no spread).
+    //  Cost of minting `a` OBS-wei from supply `s` is the exact integral
+    //  of P over [s, s + a]; because P is affine the trapezoid
+    //  ((P(s) + P(s+a)) / 2) * a is exactly that integral. The same
+    //  expression over [s - a, s] is the exit return, so the two legs
+    //  integrate the identical interval and there is no spread beyond
+    //  rounding.
+    //
+    //  Rounding is deliberately asymmetric: buys round **up**, payouts
+    //  round **down**. See `_integralUp`. A round trip therefore loses at
+    //  most 1 DAI-wei (1e-18 DAI) rather than being exactly neutral,
+    //  which is the safe direction for the reserve.
     //
     //  With BASE_PRICE = 1e12 and SLOPE = 1e6 the price of 1 whole OBS
     //  runs from 0.000001 DAI at zero supply, through 0.1 DAI at the
@@ -157,6 +163,11 @@ contract Obscura is
 
     uint256 public constant BASE_PRICE = 1e12;
     uint256 public constant SLOPE = 1e6;
+
+    /// @dev `2 * 1e18 * 1e18`: the trapezoid's halving, the price scale and
+    ///      the OBS-wei scale, applied as one division so the integral
+    ///      rounds exactly once and never at an intermediate step.
+    uint256 private constant INTEGRAL_DENOMINATOR = 2 * 1e18 * 1e18;
 
     // =================================================================
     //  Supply / burn ("exit") accounting — UI counters
@@ -196,6 +207,19 @@ contract Obscura is
     // =================================================================
     //  PQC-WOTS+ registry (the real on-chain post-quantum path)
     // =================================================================
+
+    /**
+     * @notice The stateless WOTS+ / Merkle verifier this token uses.
+     *
+     *         Deployed by this contract's own constructor, never supplied
+     *         by the deployer and never replaceable, so the verifier's code
+     *         is pinned by `Obscura`'s creation code. It exists as a
+     *         separate runtime only because the two together exceed the
+     *         EIP-170 24,576-byte limit; the split is a bytecode-layout
+     *         decision, not a trust boundary. Exposed publicly so a DAO
+     *         vault can verify against exactly the same code path.
+     */
+    PqcWotsVerifier public immutable WOTS_VERIFIER;
 
     /// @notice Smallest tree an account may register: 2^4 = 16 leaves.
     uint8 public constant WOTS_MIN_TREE_HEIGHT = 4;
@@ -280,6 +304,8 @@ contract Obscura is
     bytes32 public constant PQC_ACTION_ROTATE_TREE = keccak256("OBS_PQC_ROTATE_TREE_V1");
     bytes32 public constant PQC_ACTION_REGISTER_NEXT = keccak256("OBS_PQC_REGISTER_NEXT_V1");
     bytes32 public constant PQC_ACTION_CLEAR_NEXT = keccak256("OBS_PQC_CLEAR_NEXT_V1");
+    bytes32 public constant PQC_ACTION_BURN = keccak256("OBS_PQC_BURN_V1");
+    bytes32 public constant PQC_ACTION_TRANSFER_AND_CALL = keccak256("OBS_PQC_TRANSFER_AND_CALL_V1");
 
     /**
      * @notice A complete WOTS+ authorisation. Passed as a calldata
@@ -407,11 +433,12 @@ contract Obscura is
      *        is the correct choice for a deployment that relies solely
      *        on the native PQC-WOTS+ path.
      */
-    constructor(address initialPqVerifier)
-        ERC20("Obscura", "OBS")
-        ERC20Capped(MAX_SUPPLY)
-        ERC20Permit("Obscura")
-    {
+    constructor(address initialPqVerifier) ERC20("Obscura", "OBS") ERC20Capped(MAX_SUPPLY) ERC20Permit("Obscura") {
+        // Created here, not passed in: nobody — deployer included — gets
+        // to choose the code that decides whether a post-quantum
+        // signature is valid.
+        WOTS_VERIFIER = new PqcWotsVerifier();
+
         // `_update` records `totalMinted`; the cap is enforced by both
         // `ERC20Capped._update` and `ERC20Votes._update`.
         _mint(RECIPIENT, INITIAL_MINT);
@@ -565,8 +592,13 @@ contract Obscura is
     function curveLiabilities() public view returns (uint256) {
         uint256 s = totalSupply();
         if (s == 0) return 0;
-        uint256 endPrice = BASE_PRICE + ((s * SLOPE) / 1e18);
-        return (s * ((BASE_PRICE + endPrice) / 2)) / 1e18;
+        // The same integral the curve itself charges, taken over [0, s].
+        // This used to re-implement the trapezoid inline, and carried the
+        // same truncate-the-mean-first error `_integral` did - which
+        // understated liabilities and so overstated
+        // `reserveBackingRatioBps()`, the one number that discloses the
+        // un-backed initial mint.
+        return _integral(0, s, s);
     }
 
     /**
@@ -800,33 +832,36 @@ contract Obscura is
      *      the simulation paths.
      *
      *      Keeping it in one place matters for more than tidiness: an
-     *      earlier revision called `verifyWotsBound` and then, on
-     *      failure, re-ran `verifyWots` to classify the error, which
-     *      inlined the 133-chain verifier three times over and pushed
-     *      the deployed bytecode past the 24,576-byte EIP-170 limit.
+     *      earlier revision verified and then, on failure, re-ran the
+     *      verifier to classify the error, which inlined the 133-chain
+     *      check twice over. Bytecode size is the binding constraint on
+     *      this contract — see `WOTS_VERIFIER` — so the classification
+     *      now comes back as a status code from a single pass.
      *
      *      `actionHash` is re-encoded to base-4 on chain, so the caller
      *      cannot substitute a message for the one they signed.
      */
-    function _checkWots(bytes32 actionHash, WotsProof memory proof, bytes32 root, bool doRevert)
+    function _checkWots(bytes32 actionHash, WotsProof calldata proof, bytes32 root, bool doRevert)
         private
-        pure
+        view
         returns (bool)
     {
-        bytes32[] memory m = PqcWotsPlus.encodeMessageBase4(actionHash);
-        if (!PqcWotsPlus.verifyWots(m, proof.sigma, proof.pk, proof.r, proof.k)) {
-            if (doRevert) revert PqcWotsPlus.WotsChainMismatch();
-            return false;
+        // STATICCALL into the immutable verifier: no storage, no state
+        // change, no re-entrancy surface. Malformed input (`BadWotsLength`,
+        // `BadWotsDigit`) reverts inside the verifier and bubbles up here
+        // with its selector intact.
+        uint8 code = WOTS_VERIFIER.check(
+            actionHash, proof.sigma, proof.pk, proof.r, proof.k, root, proof.merkleProof, proof.leafIndex
+        );
+        if (code == 0) return true;
+        if (doRevert) {
+            if (code == 1) revert PqcWotsPlus.WotsChainMismatch();
+            revert PqcWotsPlus.MerkleProofMismatch();
         }
-        bytes32 leaf = PqcWotsPlus.leafCommitment(proof.r, proof.k, proof.pk);
-        if (!PqcWotsPlus.verifyMerkleProof(root, leaf, proof.merkleProof, proof.leafIndex)) {
-            if (doRevert) revert PqcWotsPlus.MerkleProofMismatch();
-            return false;
-        }
-        return true;
+        return false;
     }
 
-    function _consumeWotsProof(address account, bytes32 actionHash, WotsProof memory proof) private {
+    function _consumeWotsProof(address account, bytes32 actionHash, WotsProof calldata proof) private {
         WotsTree storage t = _activeTree[account];
         bytes32 root = t.root;
         if (root == bytes32(0)) revert NoActiveTree();
@@ -895,31 +930,7 @@ contract Obscura is
      *
      *         Reverts on any failure; returns `true` on success.
      */
-    function verifyPqcWotsSignature(
-        bytes32 actionHash,
-        bytes32[] calldata wotsSigma,
-        bytes32[] calldata wotsPk,
-        bytes32[] calldata wotsR,
-        uint256 wotsK,
-        uint256 leafIndex,
-        bytes32[] calldata merkleProof
-    ) external returns (bool) {
-        _consumeWotsProof(
-            msg.sender,
-            actionHash,
-            WotsProof({
-                sigma: wotsSigma,
-                pk: wotsPk,
-                r: wotsR,
-                k: wotsK,
-                leafIndex: leafIndex,
-                merkleProof: merkleProof
-            })
-        );
-        return true;
-    }
 
-    /// @notice Struct-argument form of `verifyPqcWotsSignature`.
     function verifyPqcWotsSignature(bytes32 actionHash, WotsProof calldata proof) external returns (bool) {
         _consumeWotsProof(msg.sender, actionHash, proof);
         return true;
@@ -931,36 +942,19 @@ contract Obscura is
      *         perform next-tree promotion and does not consume the
      *         leaf. Returns false instead of reverting.
      */
-    function verifyPqcWotsSignatureView(
-        bytes32 actionHash,
-        bytes32[] calldata wotsSigma,
-        bytes32[] calldata wotsPk,
-        bytes32[] calldata wotsR,
-        uint256 wotsK,
-        uint256 leafIndex,
-        bytes32[] calldata merkleProof
-    ) external view returns (bool) {
+
+    function verifyPqcWotsSignatureView(bytes32 actionHash, WotsProof calldata proof) external view returns (bool) {
         WotsTree storage t = _activeTree[msg.sender];
         bytes32 root = t.root;
         if (root == bytes32(0)) return false;
         uint256 leaves = uint256(1) << t.height;
         if (t.leavesUsed >= leaves) return false;
-        if (leafIndex >= leaves) return false;
-        if (merkleProof.length != t.height) return false;
-        if (_wotsBitmap[msg.sender][t.epoch][leafIndex >> 8] & (uint256(1) << (leafIndex & 255)) != 0) return false;
-        return _checkWots(
-            actionHash,
-            WotsProof({
-                sigma: wotsSigma,
-                pk: wotsPk,
-                r: wotsR,
-                k: wotsK,
-                leafIndex: leafIndex,
-                merkleProof: merkleProof
-            }),
-            root,
-            false
-        );
+        if (proof.leafIndex >= leaves) return false;
+        if (proof.merkleProof.length != t.height) return false;
+        if (_wotsBitmap[msg.sender][t.epoch][proof.leafIndex >> 8] & (uint256(1) << (proof.leafIndex & 255)) != 0) {
+            return false;
+        }
+        return _checkWots(actionHash, proof, root, false);
     }
 
     // =================================================================
@@ -975,9 +969,8 @@ contract Obscura is
     // =================================================================
 
     function transferActionHash(address from, address to, uint256 value) public view returns (bytes32) {
-        return keccak256(
-            abi.encode(PQC_ACTION_TRANSFER, block.chainid, address(this), from, to, value, wotsNonces[from])
-        );
+        return
+            keccak256(abi.encode(PQC_ACTION_TRANSFER, block.chainid, address(this), from, to, value, wotsNonces[from]));
     }
 
     function exitActionHash(address from, uint256 tokenAmount, uint256 minDaiOut) public view returns (bytes32) {
@@ -993,12 +986,15 @@ contract Obscura is
     }
 
     function disableGuardActionHash(address account) public view returns (bytes32) {
-        return keccak256(abi.encode(PQC_ACTION_DISABLE_GUARD, block.chainid, address(this), account, wotsNonces[account]));
+        return
+            keccak256(abi.encode(PQC_ACTION_DISABLE_GUARD, block.chainid, address(this), account, wotsNonces[account]));
     }
 
     function rotateTreeActionHash(address account, bytes32 newRoot, uint8 height) public view returns (bytes32) {
         return keccak256(
-            abi.encode(PQC_ACTION_ROTATE_TREE, block.chainid, address(this), account, newRoot, height, wotsNonces[account])
+            abi.encode(
+                PQC_ACTION_ROTATE_TREE, block.chainid, address(this), account, newRoot, height, wotsNonces[account]
+            )
         );
     }
 
@@ -1006,6 +1002,37 @@ contract Obscura is
         return keccak256(
             abi.encode(
                 PQC_ACTION_REGISTER_NEXT, block.chainid, address(this), account, newRoot, height, wotsNonces[account]
+            )
+        );
+    }
+
+    /// @notice Digest for `pqcBurn`. Distinct from `exitActionHash`, so an
+    ///         authorisation to burn cannot be replayed as an authorisation
+    ///         to drain the DAI reserve.
+    function burnActionHash(address from, uint256 value) public view returns (bytes32) {
+        return keccak256(abi.encode(PQC_ACTION_BURN, block.chainid, address(this), from, value, wotsNonces[from]));
+    }
+
+    /// @notice Digest for `pqcTransferAndCall`. `data` is committed to by
+    ///         hash: a vault reads that payload to decide who gets credited,
+    ///         so leaving it unsigned would let anyone who sees the
+    ///         authorisation in the mempool redirect the deposit while
+    ///         keeping `to` and `value` intact.
+    function transferAndCallActionHash(address from, address to, uint256 value, bytes calldata data)
+        public
+        view
+        returns (bytes32)
+    {
+        return keccak256(
+            abi.encode(
+                PQC_ACTION_TRANSFER_AND_CALL,
+                block.chainid,
+                address(this),
+                from,
+                to,
+                value,
+                keccak256(data),
+                wotsNonces[from]
             )
         );
     }
@@ -1090,6 +1117,46 @@ contract Obscura is
         return true;
     }
 
+    /**
+     * @notice Post-quantum authorised burn. Without this a guarded
+     *         account could never call `burn` / `burnFrom` at all: the
+     *         guard rejects the debit and, unlike every other debit path,
+     *         `ERC20Burnable` had no PQC-authorised counterpart.
+     */
+    function pqcBurn(uint256 value, WotsProof calldata proof) external nonReentrant {
+        bytes32 actionHash = burnActionHash(msg.sender, value);
+        _consumeWotsProof(msg.sender, actionHash, proof);
+        _armPqcAuth(msg.sender, address(0), value);
+        _burn(msg.sender, value);
+        _disarmPqcAuth();
+    }
+
+    /**
+     * @notice Post-quantum authorised ERC-1363 deposit — the single
+     *         transaction that moves OBS into a DAO vault *and* notifies
+     *         it, for accounts that have turned the guard on. Plain
+     *         `transferAndCall` reverts under the guard, which would
+     *         otherwise leave the accounts with the most to protect
+     *         unable to use the vault-deposit path at all.
+     *
+     *         The recipient hook runs only after the authorisation has
+     *         been disarmed and the leaf consumed, so the untrusted
+     *         callback has no standing authorisation to exploit.
+     */
+    function pqcTransferAndCall(address to, uint256 value, bytes calldata data, WotsProof calldata proof)
+        external
+        nonReentrant
+        returns (bool)
+    {
+        bytes32 actionHash = transferAndCallActionHash(msg.sender, to, value, data);
+        _consumeWotsProof(msg.sender, actionHash, proof);
+        _armPqcAuth(msg.sender, to, value);
+        _transfer(msg.sender, to, value);
+        _disarmPqcAuth();
+        _checkOnTransferReceived(msg.sender, msg.sender, to, value, data);
+        return true;
+    }
+
     // =================================================================
     //  Hybrid dual-secp256k1 attestation
     // =================================================================
@@ -1151,8 +1218,7 @@ contract Obscura is
         if (registeredKey == bytes32(0)) return false;
         if (userSignature.length != 65 || verifierSignature.length != 65) return false;
 
-        bytes32 structHash =
-            keccak256(abi.encode(PQC_TYPEHASH, signer, registeredKey, actionHash, pqcNonces[signer]));
+        bytes32 structHash = keccak256(abi.encode(PQC_TYPEHASH, signer, registeredKey, actionHash, pqcNonces[signer]));
         bytes32 digest = _hashTypedDataV4(structHash);
 
         (address recoveredUser, ECDSA.RecoverError err1,) = digest.tryRecover(userSignature);
@@ -1282,11 +1348,7 @@ contract Obscura is
         return true;
     }
 
-    function approveAndCall(address spender, uint256 value, bytes calldata data)
-        external
-        nonReentrant
-        returns (bool)
-    {
+    function approveAndCall(address spender, uint256 value, bytes calldata data) external nonReentrant returns (bool) {
         _approve(msg.sender, spender, value);
         _checkOnApprovalReceived(msg.sender, spender, value, data);
         return true;
@@ -1338,7 +1400,7 @@ contract Obscura is
     function getCostForTokens(uint256 tokenAmount) public view returns (uint256) {
         uint256 currentSupply = totalSupply();
         if (currentSupply + tokenAmount > MAX_SUPPLY) revert ExceedsMaxSupply();
-        return _integral(currentSupply, currentSupply + tokenAmount, tokenAmount);
+        return _integralUp(currentSupply, currentSupply + tokenAmount, tokenAmount);
     }
 
     /// @notice DAI-wei returned for burning `tokenAmount` OBS-wei right now.
@@ -1349,12 +1411,64 @@ contract Obscura is
         return _integral(currentSupply - tokenAmount, currentSupply, tokenAmount);
     }
 
-    /// @dev Trapezoidal integral of the affine price curve over
-    ///      [`lo`, `hi`], which for an affine function is exact.
+    /**
+     * @dev Numerator of the exact integral of the price curve over
+     *      [`lo`, `hi`], before the single division by
+     *      `INTEGRAL_DENOMINATOR`:
+     *
+     *          integral = amount * (2*BASE_PRICE*1e18 + SLOPE*(lo + hi))
+     *                     ---------------------------------------------
+     *                                   2 * 1e18 * 1e18
+     *
+     *      Nothing is rounded before that division. This matters more than
+     *      it looks. Evaluating `P(x) = BASE_PRICE + x*SLOPE/1e18` at each
+     *      endpoint first floors the price, which turns `P` into a step
+     *      function — and the trapezoid identity
+     *      `I(a,b) + I(b,c) == I(a,c)` holds for an affine `P`, not for a
+     *      step function. Under the endpoint-flooring form, splitting a
+     *      purchase and redeeming it whole broke that identity by up to
+     *      `amount / 2e18` DAI-wei in the buyer's favour — dust, but the
+     *      reserve leaking in the wrong direction, and it is what
+     *      `testFuzz_ExitNeverExceedsBuyCost` caught.
+     *
+     *      Overflow: `lo + hi <= 2 * MAX_SUPPLY = 2e30`, so the bracket is
+     *      at most `2e30 + 1e6 * 2e30 ~= 2e36`, and `amount <= 1e30` puts
+     *      the product at ~2e66 — comfortably inside uint256 (~1.16e77).
+     */
+    function _integralNumerator(uint256 lo, uint256 hi, uint256 amount) private pure returns (uint256) {
+        return amount * ((2 * BASE_PRICE * 1e18) + (SLOPE * (lo + hi)));
+    }
+
+    /// @dev Integral rounded **down**. Used wherever the contract pays out
+    ///      or discloses a liability.
     function _integral(uint256 lo, uint256 hi, uint256 amount) private pure returns (uint256) {
-        uint256 loPrice = BASE_PRICE + ((lo * SLOPE) / 1e18);
-        uint256 hiPrice = BASE_PRICE + ((hi * SLOPE) / 1e18);
-        return (amount * ((loPrice + hiPrice) / 2)) / 1e18;
+        return _integralNumerator(lo, hi, amount) / INTEGRAL_DENOMINATOR;
+    }
+
+    /**
+     * @dev Integral rounded **up**. Used for the price a buyer pays.
+     *
+     *      The direction matters. With both legs rounded down, splitting a
+     *      purchase into `n` pieces truncates `n` times while redeeming the
+     *      whole position truncates once, and
+     *      `floor(x) + floor(y) <= floor(x + y)` — so the redemption could
+     *      return up to `n - 1` DAI-wei more than the purchases paid in.
+     *      Found by `testFuzz_ExitNeverExceedsBuyCost`: two buys totalling
+     *      250 wei redeemed for 251.
+     *
+     *      Dust, and far cheaper to leave than to farm at Arbitrum gas
+     *      prices — but it is the reserve leaking in the wrong direction,
+     *      and the fix is free. Charging `ceil` on the way in makes
+     *      `ceil(x) + ceil(y) >= ceil(x + y) >= floor(x + y)` hold for any
+     *      split, so no sequence of buys can be unwound for a profit.
+     *
+     *      The cost is that a buy-then-exit round trip now loses at most
+     *      1 DAI-wei (1e-18 DAI) to rounding instead of being exactly
+     *      neutral. That is the safe direction for the reserve.
+     */
+    function _integralUp(uint256 lo, uint256 hi, uint256 amount) private pure returns (uint256) {
+        uint256 numerator = _integralNumerator(lo, hi, amount);
+        return (numerator + INTEGRAL_DENOMINATOR - 1) / INTEGRAL_DENOMINATOR;
     }
 
     /// @notice Non-reverting quote for a buy. `ok` is false when the
@@ -1363,7 +1477,7 @@ contract Obscura is
     function quoteBuy(uint256 tokenAmount) external view returns (bool ok, uint256 daiCost) {
         uint256 currentSupply = totalSupply();
         if (tokenAmount == 0 || currentSupply + tokenAmount > MAX_SUPPLY) return (false, 0);
-        return (true, _integral(currentSupply, currentSupply + tokenAmount, tokenAmount));
+        return (true, _integralUp(currentSupply, currentSupply + tokenAmount, tokenAmount));
     }
 
     /// @notice Non-reverting quote for an exit. `ok` is false when the
@@ -1396,14 +1510,14 @@ contract Obscura is
         _buy(tokenAmount, maxDaiCost);
     }
 
-    /**
-     * @notice Unbounded-price convenience overload: accepts whatever
-     *         the curve costs at execution time. Prefer the two-argument
-     *         form in production integrations.
-     */
-    function buyWithDAI(uint256 tokenAmount) external nonReentrant {
-        _buy(tokenAmount, type(uint256).max);
-    }
+    // There is deliberately no single-argument `buyWithDAI(uint256)` or
+    // `exitToDAI(uint256)`. On a bonding curve the price is a pure
+    // function of supply, which makes sandwiching mechanical and
+    // profitable: front-run a buy to push the price up, let the victim
+    // mint at the higher price, then exit into the supply they created.
+    // An entry point that accepts any price is an entry point that
+    // cannot refuse that trade, so the bound is required rather than
+    // optional. Pass `type(uint256).max` / `0` to opt out explicitly.
 
     function _buy(uint256 tokenAmount, uint256 maxDaiCost) private {
         if (tokenAmount == 0) revert ZeroAmount();
@@ -1432,11 +1546,6 @@ contract Obscura is
      */
     function exitToDAI(uint256 tokenAmount, uint256 minDaiOut) public nonReentrant {
         _exit(tokenAmount, minDaiOut);
-    }
-
-    /// @notice Slippage-free convenience overload of `exitToDAI`.
-    function exitToDAI(uint256 tokenAmount) external nonReentrant {
-        _exit(tokenAmount, 0);
     }
 
     /// @notice Post-quantum authorised exit, for accounts with the

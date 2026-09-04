@@ -1,15 +1,27 @@
 {
   "name": "obs-arbitrum",
   "version": "1.0.0",
-  "description": "**Foundry is a blazing fast, portable and modular toolkit for Ethereum application development written in Rust.**",
+  "description": "Obscura (OBS) on Arbitrum One: immutable, admin-less ERC-20 with a linear DAI bonding curve and on-chain WOTS+ post-quantum authorisation.",
   "main": "deploy.js",
   "directories": {
     "lib": "lib",
     "test": "test"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "build": "forge build --sizes",
+    "test": "forge test",
+    "fmt": "forge fmt",
+    "fmt:check": "forge fmt --check",
+    "gas": "forge test --match-test GasBenchmark -vv",
+    "check": "forge fmt --check && forge build --sizes && forge test",
+    "deploy:walletconnect": "node deploy.js"
   },
-  "keywords": [],
+  "keywords": [
+    "arbitrum",
+    "erc20",
+    "bonding-curve",
+    "post-quantum",
+    "wots"
+  ],
   "type": "commonjs"
 }

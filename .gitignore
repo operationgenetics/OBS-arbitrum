@@ -20,3 +20,6 @@ docs/
 !.env.example
 node_modules
 node_modules
+
+# Local dev server output
+server.log

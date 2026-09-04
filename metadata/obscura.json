@@ -2,11 +2,14 @@
   "name": "Obscura",
   "symbol": "OBS",
   "decimals": 18,
-  "description": "Obscura ($OBS) is a DAI-backed utility and ecosystem token deployed on Arbitrum One with a 0.5% deflationary burn tax.",
+  "description": "Obscura (OBS) is an immutable, admin-less ERC-20 on Arbitrum One with a 1 trillion hard cap, a linear DAI bonding curve for minting and redemption, on-chain WOTS+ post-quantum transfer authorisation, and on-chain burn/exit counters.",
   "image": "ipfs://bafybeiecpsmhrbrw75xd2did3fhwp4ybgetah7lu3v3wy6vgrogarbq2lq",
   "properties": {
     "category": "utility",
     "network": "Arbitrum One",
-    "bonding_curve": "LinearDAI"
+    "max_supply": "1000000000000",
+    "initial_mint": "100000000000",
+    "bonding_curve": "LinearDAI",
+    "post_quantum": "WOTS+ (keccak256 hash-based), verified on chain"
   }
 }

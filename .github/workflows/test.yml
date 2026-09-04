@@ -21,6 +21,8 @@ jobs:
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: stable
 
       - name: Show Forge version
         run: forge --version
@@ -28,7 +30,12 @@ jobs:
       - name: Run Forge fmt
         run: forge fmt --check
 
-      - name: Run Forge build
+      # `--sizes` exits non-zero when a contract breaks the EIP-170
+      # 24,576-byte runtime limit. This is the gate that would have caught
+      # the token being 1,513 bytes over and undeployable; `forge test`
+      # does not enforce the limit and passed happily for three audit
+      # passes while it did. Do not drop the flag.
+      - name: Run Forge build (enforces EIP-170)
         run: forge build --sizes
 
       - name: Run Forge tests

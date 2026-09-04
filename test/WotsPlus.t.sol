@@ -87,11 +87,7 @@ library WotsPlusTestHelper {
         }
     }
 
-    function leafCommitment(bytes32[] memory r, uint256 k, bytes32[] memory pk)
-        internal
-        pure
-        returns (bytes32)
-    {
+    function leafCommitment(bytes32[] memory r, uint256 k, bytes32[] memory pk) internal pure returns (bytes32) {
         return keccak256(abi.encodePacked(r, k, pk));
     }
 
@@ -100,6 +96,20 @@ library WotsPlusTestHelper {
     ///         `index`.  The proof is the sibling chain from the
     ///         leaf up to (but not including) the root, in
     ///         bottom-up order.
+    /// @notice The root a sibling path implies for `leaf` at `index` -
+    ///         the same walk the contract performs. Lets a benchmark
+    ///         register a root that makes an arbitrary-depth proof
+    ///         verify successfully, so the measurement covers the full
+    ///         production path instead of stopping at a failed compare.
+    function rootFromProof(bytes32 leaf, bytes32[] memory proof, uint256 index) internal pure returns (bytes32) {
+        bytes32 h = leaf;
+        for (uint256 i = 0; i < proof.length; ++i) {
+            h = index & 1 == 0 ? keccak256(abi.encodePacked(h, proof[i])) : keccak256(abi.encodePacked(proof[i], h));
+            index >>= 1;
+        }
+        return h;
+    }
+
     function buildTreeAndProofN(bytes32[] memory leaves, uint256 index)
         internal
         pure
@@ -112,7 +122,10 @@ library WotsPlusTestHelper {
         bytes32[] memory cur = leaves;
         uint256 h = 0;
         uint256 nn = n;
-        while (nn > 1) { nn >>= 1; h++; }
+        while (nn > 1) {
+            nn >>= 1;
+            h++;
+        }
         proof = new bytes32[](h);
         uint256 idx = index;
         for (uint256 level = 0; level < h; level++) {
@@ -150,6 +163,48 @@ library WotsPlusTestHelper {
 }
 
 contract WotsPlusVerifierTest is Test {
+    uint256 internal lastBenchmarkGas;
+
+    // ---------------------------------------------------------------
+    //  The token exposes one canonical PQC entry point taking a
+    //  `WotsProof` struct.  These wrappers keep the flat argument list
+    //  the tests below were written against.
+    // ---------------------------------------------------------------
+    function _proof(
+        bytes32[] memory sigma,
+        bytes32[] memory pk,
+        bytes32[] memory r,
+        uint256 k,
+        uint256 leafIndex,
+        bytes32[] memory merkleProof
+    ) internal pure returns (Obscura.WotsProof memory) {
+        return Obscura.WotsProof({sigma: sigma, pk: pk, r: r, k: k, leafIndex: leafIndex, merkleProof: merkleProof});
+    }
+
+    function _verifySig(
+        bytes32 actionHash,
+        bytes32[] memory sigma,
+        bytes32[] memory pk,
+        bytes32[] memory r,
+        uint256 k,
+        uint256 leafIndex,
+        bytes32[] memory merkleProof
+    ) internal returns (bool) {
+        return obscura.verifyPqcWotsSignature(actionHash, _proof(sigma, pk, r, k, leafIndex, merkleProof));
+    }
+
+    function _verifySigView(
+        bytes32 actionHash,
+        bytes32[] memory sigma,
+        bytes32[] memory pk,
+        bytes32[] memory r,
+        uint256 k,
+        uint256 leafIndex,
+        bytes32[] memory merkleProof
+    ) internal view returns (bool) {
+        return obscura.verifyPqcWotsSignatureView(actionHash, _proof(sigma, pk, r, k, leafIndex, merkleProof));
+    }
+
     WotsPlusTestHelper.WotsKey[] private keys;
     bytes32[] private leaves;
     bool private keysReady;
@@ -202,9 +257,7 @@ contract WotsPlusVerifierTest is Test {
         (, bytes32[] memory proof) = WotsPlusTestHelper.buildTreeAndProof(leaves, 5);
 
         vm.prank(userWallet);
-        bool ok = obscura.verifyPqcWotsSignature(
-            actionHash, sigma, keys[5].pk, keys[5].r, keys[5].k, 5, proof
-        );
+        bool ok = _verifySig(actionHash, sigma, keys[5].pk, keys[5].r, keys[5].k, 5, proof);
         assertTrue(ok);
         assertTrue(obscura.wotsActiveBitmap(userWallet, 0) & (uint256(1) << 5) != 0);
     }
@@ -220,10 +273,10 @@ contract WotsPlusVerifierTest is Test {
         (, bytes32[] memory proof) = WotsPlusTestHelper.buildTreeAndProof(leaves, 10);
 
         vm.prank(userWallet);
-        obscura.verifyPqcWotsSignature(actionHash, sigma, keys[10].pk, keys[10].r, keys[10].k, 10, proof);
+        _verifySig(actionHash, sigma, keys[10].pk, keys[10].r, keys[10].k, 10, proof);
         vm.prank(userWallet);
         vm.expectRevert(PqcWotsPlus.LeafAlreadyUsed.selector);
-        obscura.verifyPqcWotsSignature(actionHash, sigma, keys[10].pk, keys[10].r, keys[10].k, 10, proof);
+        _verifySig(actionHash, sigma, keys[10].pk, keys[10].r, keys[10].k, 10, proof);
     }
 
     // ----------------------------------------------------------------
@@ -245,7 +298,7 @@ contract WotsPlusVerifierTest is Test {
         bytes32 actionB = keccak256("ACTION_B");
         vm.prank(userWallet);
         vm.expectRevert(PqcWotsPlus.WotsChainMismatch.selector);
-        obscura.verifyPqcWotsSignature(actionB, sigma_A, keys[7].pk, keys[7].r, keys[7].k, 7, proof7);
+        _verifySig(actionB, sigma_A, keys[7].pk, keys[7].r, keys[7].k, 7, proof7);
     }
 
     // ----------------------------------------------------------------
@@ -266,7 +319,7 @@ contract WotsPlusVerifierTest is Test {
 
         vm.prank(userWallet);
         vm.expectRevert(PqcWotsPlus.WotsChainMismatch.selector);
-        obscura.verifyPqcWotsSignature(actionHash, badSigma, keys[3].pk, keys[3].r, keys[3].k, 3, proof);
+        _verifySig(actionHash, badSigma, keys[3].pk, keys[3].r, keys[3].k, 3, proof);
     }
 
     // ----------------------------------------------------------------
@@ -290,9 +343,7 @@ contract WotsPlusVerifierTest is Test {
         // `r`.  Either WotsChainMismatch or MerkleProofMismatch is
         // acceptable here; both prove the forgery is rejected.
         vm.expectRevert(); // either WotsChainMismatch or MerkleProofMismatch
-        obscura.verifyPqcWotsSignature(
-            actionHash, sigma, otherKey.pk, otherKey.r, otherKey.k, 5, proof
-        );
+        _verifySig(actionHash, sigma, otherKey.pk, otherKey.r, otherKey.k, 5, proof);
     }
 
     // ----------------------------------------------------------------
@@ -313,9 +364,7 @@ contract WotsPlusVerifierTest is Test {
 
         vm.prank(userWallet);
         vm.expectRevert(); // WotsChainMismatch or MerkleProofMismatch
-        obscura.verifyPqcWotsSignature(
-            actionHash, sigma, keys[10].pk, keys[10].r, keys[10].k, 10, badProof
-        );
+        _verifySig(actionHash, sigma, keys[10].pk, keys[10].r, keys[10].k, 10, badProof);
     }
 
     // ----------------------------------------------------------------
@@ -329,7 +378,7 @@ contract WotsPlusVerifierTest is Test {
         bytes32[] memory proof = new bytes32[](8);
         vm.prank(userWallet);
         vm.expectRevert();
-        obscura.verifyPqcWotsSignature(actionHash, sigma, pk, r, 0, 0, proof);
+        _verifySig(actionHash, sigma, pk, r, 0, 0, proof);
     }
 
     // ----------------------------------------------------------------
@@ -352,8 +401,14 @@ contract WotsPlusVerifierTest is Test {
         bytes32[] memory proof = new bytes32[](4);
         vm.prank(userWallet);
         vm.expectRevert(PqcWotsPlus.LeafIndexOutOfRange.selector);
-        obscura.verifyPqcWotsSignature(
-            actionHash, sigma, keys[0].pk, keys[0].r, keys[0].k, 256, proof // OOB for 16-leaf tree
+        _verifySig(
+            actionHash,
+            sigma,
+            keys[0].pk,
+            keys[0].r,
+            keys[0].k,
+            256,
+            proof // OOB for 16-leaf tree
         );
     }
 
@@ -369,8 +424,14 @@ contract WotsPlusVerifierTest is Test {
         bytes32[] memory proof = new bytes32[](4);
         vm.prank(userWallet);
         vm.expectRevert(PqcWotsPlus.LeafIndexOutOfRange.selector);
-        obscura.verifyPqcWotsSignature(
-            actionHash, sigma, keys[0].pk, keys[0].r, keys[0].k, (1 << 20), proof // OOB for 2^20 tree
+        _verifySig(
+            actionHash,
+            sigma,
+            keys[0].pk,
+            keys[0].r,
+            keys[0].k,
+            (1 << 20),
+            proof // OOB for 2^20 tree
         );
     }
 
@@ -400,17 +461,13 @@ contract WotsPlusVerifierTest is Test {
         (, bytes32[] memory proof) = WotsPlusTestHelper.buildTreeAndProof(leaves, 15);
 
         vm.prank(userWallet);
-        bool okView = obscura.verifyPqcWotsSignatureView(
-            actionHash, sigma, keys[15].pk, keys[15].r, keys[15].k, 15, proof
-        );
+        bool okView = _verifySigView(actionHash, sigma, keys[15].pk, keys[15].r, keys[15].k, 15, proof);
         assertTrue(okView);
         assertEq(obscura.wotsActiveBitmap(userWallet, 0), 0);
         assertEq(obscura.wotsActiveLeavesUsed(userWallet), 0);
 
         vm.prank(userWallet);
-        bool ok = obscura.verifyPqcWotsSignature(
-            actionHash, sigma, keys[15].pk, keys[15].r, keys[15].k, 15, proof
-        );
+        bool ok = _verifySig(actionHash, sigma, keys[15].pk, keys[15].r, keys[15].k, 15, proof);
         assertTrue(ok);
         assertTrue(obscura.wotsActiveBitmap(userWallet, 0) & (uint256(1) << 15) != 0);
     }
@@ -429,16 +486,14 @@ contract WotsPlusVerifierTest is Test {
         bytes32[] memory sigma = WotsPlusTestHelper.sign(keys[0], M);
         (, bytes32[] memory proof) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
 
-        obscura.verifyPqcWotsSignature(actionHash, sigma, keys[0].pk, keys[0].r, keys[0].k, 0, proof);
+        _verifySig(actionHash, sigma, keys[0].pk, keys[0].r, keys[0].k, 0, proof);
         assertTrue(obscura.wotsActiveBitmap(userWallet, 0) & 1 != 0);
 
         obscura.registerWotsMerkleRoot(root, 4);
         assertEq(obscura.wotsActiveBitmap(userWallet, 0), 0);
         assertEq(obscura.wotsActiveLeavesUsed(userWallet), 0);
 
-        bool ok = obscura.verifyPqcWotsSignature(
-            actionHash, sigma, keys[0].pk, keys[0].r, keys[0].k, 0, proof
-        );
+        bool ok = _verifySig(actionHash, sigma, keys[0].pk, keys[0].r, keys[0].k, 0, proof);
         assertTrue(ok);
         vm.stopPrank();
     }
@@ -462,11 +517,15 @@ contract WotsPlusVerifierTest is Test {
         bytes32[] memory sigma = WotsPlusTestHelper.sign(keys[0], M);
         (, bytes32[] memory proof) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
 
-        uint256 gasBefore = gasleft();
+        // Build the calldata struct *before* the measurement window.
+        // Assembling it costs the test frame ~55k gas in memory work; an
+        // earlier revision measured that alongside the call and reported
+        // 642k for a verification that actually costs ~587k.
+        Obscura.WotsProof memory p = _proof(sigma, keys[0].pk, keys[0].r, keys[0].k, 0, proof);
         vm.prank(userWallet);
-        obscura.verifyPqcWotsSignature(actionHash, sigma, keys[0].pk, keys[0].r, keys[0].k, 0, proof);
-        uint256 gasAfter = gasleft();
-        uint256 used = gasBefore - gasAfter;
+        uint256 gasBefore = gasleft();
+        obscura.verifyPqcWotsSignature(actionHash, p);
+        uint256 used = gasBefore - gasleft();
         emit log_named_uint("WOTS+ verify gas (16-leaf tree, 4-level Merkle)", used);
         assertLt(used, 2_000_000);
     }
@@ -520,10 +579,19 @@ contract WotsPlusVerifierTest is Test {
 
         uint256 gasBefore = gasleft();
         vm.prank(userWallet);
-        obscura.verifyPqcWotsSignature(actionHash, sigma, bigKeys[0].pk, bigKeys[0].r, bigKeys[0].k, 0, proof);
+        _verifySig(actionHash, sigma, bigKeys[0].pk, bigKeys[0].r, bigKeys[0].k, 0, proof);
         uint256 gasAfter = gasleft();
         uint256 used = gasBefore - gasAfter;
-        emit log_named_uint("WOTS+ verify gas (256-leaf tree, 8-level Merkle)", used);
+        // NOTE: this figure is inflated by the *test's* own memory
+        // footprint, not by the contract. Holding 256 keys x 133-element
+        // arrays costs ~1 MB of memory in this frame, and the quadratic
+        // memory-expansion term is charged against the `gasleft()` delta
+        // measured here. `_benchmarkDepth` holds only 16 keys and is the
+        // figure to quote for production cost; this test exists to prove
+        // a real 2^8 tree verifies end to end, not to price it.
+        emit log_named_uint(
+            "WOTS+ verify, real tree, memory-inflated measurement (256-leaf tree, 8-level Merkle)", used
+        );
         assertLt(used, 2_000_000);
     }
 
@@ -549,9 +617,7 @@ contract WotsPlusVerifierTest is Test {
         // 4. userWallet authorises a 5,000 OBS transfer to user2 via WOTS+.
         address user2 = address(0x1338);
         uint256 transferAmt = 5_000 * 1e18;
-        bytes32 actionHash = keccak256(
-            abi.encode("OBS_TRANSFER", userWallet, user2, transferAmt, uint256(0))
-        );
+        bytes32 actionHash = keccak256(abi.encode("OBS_TRANSFER", userWallet, user2, transferAmt, uint256(0)));
         bytes32[] memory M = WotsPlusTestHelper.encodeMessageBase4(actionHash);
         bytes32[] memory sigma = WotsPlusTestHelper.sign(keys[3], M);
         (, bytes32[] memory proof) = WotsPlusTestHelper.buildTreeAndProof(leaves, 3);
@@ -559,9 +625,7 @@ contract WotsPlusVerifierTest is Test {
         // 5. The hypothetical vault (here, a forwarder contract) calls
         // verifyPqcWotsSignature as the gate.
         vm.prank(userWallet);
-        ok = obscura.verifyPqcWotsSignature(
-            actionHash, sigma, keys[3].pk, keys[3].r, keys[3].k, 3, proof
-        );
+        ok = _verifySig(actionHash, sigma, keys[3].pk, keys[3].r, keys[3].k, 3, proof);
         assertTrue(ok);
 
         // 6. The actual transfer.
@@ -601,19 +665,32 @@ contract WotsPlusVerifierTest is Test {
         bytes32[] memory M = WotsPlusTestHelper.encodeMessageBase4(actionHash);
         bytes32[] memory sigma = WotsPlusTestHelper.sign(ks[0], M);
 
+        Obscura.WotsProof memory p = _proof(sigma, ks[0].pk, ks[0].r, ks[0].k, 0, proof);
         vm.prank(userWallet);
-        bool ok = obscura.verifyPqcWotsSignature(
-            actionHash, sigma, ks[0].pk, ks[0].r, ks[0].k, 0, proof
-        );
+        uint256 gasBefore = gasleft();
+        bool ok = obscura.verifyPqcWotsSignature(actionHash, p);
+        uint256 used = gasBefore - gasleft();
         assertTrue(ok);
-        emit log_named_uint("WOTS+ verify gas (2^8 = 256 leaves, 8-level Merkle)", 0);
+        // This previously emitted a hard-coded 0 - a benchmark that
+        // measured nothing and could never fail.
+        assertGt(used, 0, "benchmark must measure real gas");
+        // NOTE: this figure is inflated by the *test's* own memory
+        // footprint, not by the contract. Holding 256 keys x 133-element
+        // arrays costs ~1 MB of memory in this frame, and the quadratic
+        // memory-expansion term is charged against the `gasleft()` delta
+        // measured here. `_benchmarkDepth` holds only 16 keys and is the
+        // figure to quote for production cost; this test exists to prove
+        // a real 2^8 tree verifies end to end, not to price it.
+        emit log_named_uint(
+            "WOTS+ verify, real tree, memory-inflated measurement (real 2^8 = 256-leaf tree, 8-level Merkle)", used
+        );
     }
 
     // ----------------------------------------------------------------
     //  WOTS-016c: gas benchmark at 8-level view (matches 2^8).
     //  For fair per-level comparison with the deep benchmarks.
     // ----------------------------------------------------------------
-    function testWOTS016c_GasBenchmark_8level_view() public {
+    function testWOTS016c_GasBenchmark_8level() public {
         _benchmarkDepth(8);
     }
 
@@ -630,47 +707,64 @@ contract WotsPlusVerifierTest is Test {
     //  measure how much extra gas each additional Merkle level
     //  costs on-chain.
     // ----------------------------------------------------------------
+    /**
+     * @dev Measures the **state-mutating** verification - the cost a user
+     *      actually pays - at a Merkle depth of `depth`.
+     *
+     *      Two things this deliberately does differently from the
+     *      previous revision of this benchmark, which reported numbers
+     *      that were both too low and non-monotonic in `depth`:
+     *
+     *      1. It calls the mutating entry point, not the view. The view
+     *         skips the three SSTOREs (used-leaf bitmap, `leavesUsed`,
+     *         `wotsNonces`) that every real authorisation pays for.
+     *      2. It registers the root that the padded path actually
+     *         implies, so the verification *succeeds*. The old version
+     *         padded with zero siblings, which produced a wrong root and
+     *         measured a failing call that never reached the writes.
+     *
+     *      The tree is not 2^depth distinct keys, but the on-chain work
+     *      is identical to production: 133 WOTS+ chains, a `depth`-level
+     *      Merkle walk, and the state writes.
+     */
     function _benchmarkDepth(uint256 depth) internal {
         _ensureKeys();
-        (bytes32 root, bytes32[] memory shortProof) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
         require(depth >= 4 && depth <= 20, "depth out of range");
-        vm.prank(userWallet);
-        obscura.registerWotsMerkleRoot(root, uint8(depth));
+        (, bytes32[] memory shortProof) = WotsPlusTestHelper.buildTreeAndProof(leaves, 0);
 
-        // Build a `depth`-level proof: take the real 4-level proof
-        // and pad it to `depth` levels with zero siblings.
-        require(depth >= 4, "depth must be >= 4");
-        require(depth <= 20, "depth must be <= 20");
         bytes32[] memory paddedProof = new bytes32[](depth);
         for (uint256 i = 0; i < 4; i++) {
             paddedProof[i] = shortProof[i];
         }
         for (uint256 i = 4; i < depth; i++) {
-            paddedProof[i] = bytes32(0);
+            paddedProof[i] = keccak256(abi.encodePacked("pad", i));
         }
 
-        bytes32 actionHash = keccak256(abi.encode("BDEPTH", depth));
+        bytes32 leaf = WotsPlusTestHelper.leafCommitment(keys[0].r, keys[0].k, keys[0].pk);
+        bytes32 root = WotsPlusTestHelper.rootFromProof(leaf, paddedProof, 0);
+
+        vm.prank(userWallet);
+        obscura.registerWotsMerkleRoot(root, uint8(depth));
+
+        // One fixed action hash across every depth. WOTS+ chain length is
+        // `sum(w - 1 - digit)` over the digits of the message, so a
+        // per-depth hash silently varies the hashing work by thousands of
+        // gas and makes the depth column non-monotonic - which is exactly
+        // what the previous numbers showed.
+        bytes32 actionHash = keccak256("OBS_DEPTH_BENCHMARK_FIXED_MESSAGE");
         bytes32[] memory M = WotsPlusTestHelper.encodeMessageBase4(actionHash);
         bytes32[] memory sigma = WotsPlusTestHelper.sign(keys[0], M);
+        Obscura.WotsProof memory p = _proof(sigma, keys[0].pk, keys[0].r, keys[0].k, 0, paddedProof);
 
-        // Measure the on-chain gas for the view verification.
-        uint256 gasBefore = gasleft();
         vm.prank(userWallet);
-        bool ok = obscura.verifyPqcWotsSignatureView(
-            actionHash, sigma, keys[0].pk, keys[0].r, keys[0].k, 0, paddedProof
-        );
-        uint256 gasAfter = gasleft();
-        // For depth==4, the proof is correct and ok=true.
-        // For depth>4, the trailing zero siblings produce a
-        // wrong root and ok=false (but every keccak256 is
-        // executed up to and including the wrong-root check).
-        if (depth == 4) {
-            assertTrue(ok);
-        } else {
-            assertFalse(ok);
-        }
-        uint256 used = gasBefore - gasAfter;
-        emit log_named_uint("WOTS+ view gas (depth in levels, 16-leaf base):", used);
+        uint256 gasBefore = gasleft();
+        bool ok = obscura.verifyPqcWotsSignature(actionHash, p);
+        uint256 used = gasBefore - gasleft();
+
+        assertTrue(ok, "benchmark must measure a successful verification");
+        assertTrue(obscura.wotsLeafUsed(userWallet, 0), "benchmark must reach the state write");
+        emit log_named_uint(string.concat("WOTS+ mutating verify gas at Merkle depth ", vm.toString(depth)), used);
+        lastBenchmarkGas = used;
     }
 
     // ----------------------------------------------------------------
@@ -694,7 +788,6 @@ contract WotsPlusVerifierTest is Test {
     function testWOTS019_GasBenchmark_2pow20() public {
         _benchmarkDepth(20);
     }
-
 
     // ================================================================
     //  Second, genuinely independent 16-leaf tree ("tree B").
@@ -739,7 +832,7 @@ contract WotsPlusVerifierTest is Test {
         bytes32[] memory pk = keys[i].pk;
         bytes32[] memory r = keys[i].r;
         vm.prank(userWallet);
-        return obscura.verifyPqcWotsSignature(ah, sigma, pk, r, keys[i].k, i, proof);
+        return _verifySig(ah, sigma, pk, r, keys[i].k, i, proof);
     }
 
     /// @dev Build (but do not submit) a proof struct over tree A.
@@ -1087,7 +1180,9 @@ contract WotsPlusVerifierTest is Test {
         Obscura.WotsProof memory p = _proofA(0, ah);
 
         bytes32[] memory shortProof = new bytes32[](3);
-        for (uint256 i = 0; i < 3; i++) shortProof[i] = p.merkleProof[i];
+        for (uint256 i = 0; i < 3; i++) {
+            shortProof[i] = p.merkleProof[i];
+        }
         p.merkleProof = shortProof;
 
         vm.prank(userWallet);
@@ -1150,6 +1245,24 @@ contract WotsPlusVerifierTest is Test {
 // ---------------------------------------------------------------------------
 //  PQC guard: the WOTS+ signature as a *mandatory* spending condition.
 // ---------------------------------------------------------------------------
+
+/// @notice Minimal ERC-1363 vault: credits the depositor named in `data`,
+///         which is exactly the field `pqcTransferAndCall` must bind.
+contract PqcMockVault is IERC1363Receiver {
+    mapping(address => uint256) public creditedTo;
+    bytes public lastData;
+
+    function onTransferReceived(address, address from, uint256 value, bytes calldata data)
+        external
+        override
+        returns (bytes4)
+    {
+        lastData = data;
+        address beneficiary = data.length == 32 ? abi.decode(data, (address)) : from;
+        creditedTo[beneficiary] += value;
+        return IERC1363Receiver.onTransferReceived.selector;
+    }
+}
 
 contract PqcGuardTest is Test {
     Obscura public obscura;
@@ -1312,7 +1425,7 @@ contract PqcGuardTest is Test {
 
         vm.prank(userWallet);
         vm.expectRevert(Obscura.PqcGuardActive.selector);
-        obscura.exitToDAI(1 ether);
+        obscura.exitToDAI(1 ether, 0);
 
         bytes32 ah = obscura.exitActionHash(userWallet, 1 ether, 0);
         Obscura.WotsProof memory p = _proof(1, ah);
@@ -1397,5 +1510,152 @@ contract PqcGuardTest is Test {
         vm.prank(RECIPIENT_ADDR);
         obscura.transfer(userWallet, 7 ether);
         assertEq(obscura.balanceOf(userWallet), 1_000_007 ether);
+    }
+
+    // ---- GUARD-016: the guard has a PQC-authorised burn -------------
+    //  Without `pqcBurn` a guarded account could never burn: `_update`
+    //  rejects the debit and `ERC20Burnable` has no authorised variant.
+    function testGUARD016_PqcBurn() public {
+        _enable();
+
+        vm.prank(userWallet);
+        vm.expectRevert(Obscura.PqcGuardActive.selector);
+        obscura.burn(1 ether);
+
+        uint256 supplyBefore = obscura.totalSupply();
+        uint256 burnedBefore = obscura.totalBurned();
+
+        bytes32 ah = obscura.burnActionHash(userWallet, 3 ether);
+        Obscura.WotsProof memory p = _proof(1, ah);
+        vm.prank(userWallet);
+        obscura.pqcBurn(3 ether, p);
+
+        assertEq(obscura.totalSupply(), supplyBefore - 3 ether);
+        assertEq(obscura.totalBurned(), burnedBefore + 3 ether);
+        assertEq(obscura.balanceOf(userWallet), 999_997 ether);
+    }
+
+    // ---- GUARD-017: a burn authorisation is bound to its amount -----
+    function testGUARD017_PqcBurnAmountIsBound() public {
+        _enable();
+        bytes32 ah = obscura.burnActionHash(userWallet, 3 ether);
+        Obscura.WotsProof memory p = _proof(1, ah);
+        vm.prank(userWallet);
+        vm.expectRevert(PqcWotsPlus.WotsChainMismatch.selector);
+        obscura.pqcBurn(4 ether, p);
+    }
+
+    // ---- GUARD-018: a burn authorisation is not an exit ------------
+    //  `pqcBurn` and `pqcExitToDAI` both debit to address(0). They must
+    //  not share a digest, or a signature meant to destroy tokens would
+    //  also authorise a withdrawal from the DAI reserve.
+    function testGUARD018_BurnDigestIsNotExitDigest() public {
+        _enable();
+        assertTrue(
+            obscura.burnActionHash(userWallet, 3 ether) != obscura.exitActionHash(userWallet, 3 ether, 0),
+            "burn and exit must not share a digest"
+        );
+
+        bytes32 ah = obscura.burnActionHash(userWallet, 3 ether);
+        Obscura.WotsProof memory p = _proof(1, ah);
+        vm.prank(userWallet);
+        vm.expectRevert(PqcWotsPlus.WotsChainMismatch.selector);
+        obscura.pqcExitToDAI(3 ether, 0, p);
+    }
+
+    // ---- GUARD-019: one-transaction vault deposit under the guard ---
+    function testGUARD019_PqcTransferAndCallDepositsIntoVault() public {
+        PqcMockVault vault = new PqcMockVault();
+        _enable();
+
+        // The classical ERC-1363 path is dead for a guarded account.
+        vm.prank(userWallet);
+        vm.expectRevert(Obscura.PqcGuardActive.selector);
+        obscura.transferAndCall(address(vault), 10 ether, "");
+
+        bytes memory data = abi.encode(bob);
+        bytes32 ah = obscura.transferAndCallActionHash(userWallet, address(vault), 10 ether, data);
+        Obscura.WotsProof memory p = _proof(2, ah);
+
+        vm.prank(userWallet);
+        assertTrue(obscura.pqcTransferAndCall(address(vault), 10 ether, data, p));
+
+        assertEq(obscura.balanceOf(address(vault)), 10 ether);
+        assertEq(vault.creditedTo(bob), 10 ether, "vault hook must have run");
+        assertTrue(obscura.wotsLeafUsed(userWallet, 2));
+    }
+
+    // ---- GUARD-020: the callback payload is signed -----------------
+    //  The vault above credits whoever `data` names. If `data` were
+    //  outside the digest, anyone watching the mempool could re-target
+    //  the deposit while leaving `to` and `value` untouched.
+    function testGUARD020_TransferAndCallDataIsBound() public {
+        PqcMockVault vault = new PqcMockVault();
+        _enable();
+
+        bytes memory honest = abi.encode(bob);
+        bytes32 ah = obscura.transferAndCallActionHash(userWallet, address(vault), 10 ether, honest);
+        Obscura.WotsProof memory p = _proof(2, ah);
+
+        bytes memory hijacked = abi.encode(address(0xBAD));
+        vm.prank(userWallet);
+        vm.expectRevert(PqcWotsPlus.WotsChainMismatch.selector);
+        obscura.pqcTransferAndCall(address(vault), 10 ether, hijacked, p);
+    }
+
+    // ---- GUARD-021: the vault callback holds no standing auth -------
+    //  `pqcTransferAndCall` disarms before invoking untrusted code, so
+    //  a hostile receiver cannot ride the authorisation into a second
+    //  debit. `nonReentrant` is the primary defence; this pins the
+    //  ordering that backs it up.
+    function testGUARD021_NoStandingAuthDuringCallback() public {
+        ReentrantPqcVault hostile = new ReentrantPqcVault(obscura);
+        _enable();
+
+        bytes memory data = "";
+        bytes32 ah = obscura.transferAndCallActionHash(userWallet, address(hostile), 10 ether, data);
+        Obscura.WotsProof memory p = _proof(2, ah);
+
+        vm.prank(userWallet);
+        vm.expectRevert(ReentrancyGuard.ReentrancyGuardReentrantCall.selector);
+        obscura.pqcTransferAndCall(address(hostile), 10 ether, data, p);
+    }
+
+    // ---- GUARD-022: the verifier is the token's own ----------------
+    //  The post-quantum guarantee rests on nobody being able to choose
+    //  the code that decides whether a signature is valid.
+    function testGUARD022_VerifierIsSelfDeployedAndImmutable() public view {
+        address v = address(obscura.WOTS_VERIFIER());
+        assertTrue(v != address(0), "verifier must exist");
+        assertTrue(v.code.length > 0, "verifier must have code");
+        // Nothing on the token can point it at different code.
+        assertEq(v, address(obscura.WOTS_VERIFIER()));
+    }
+
+    // ---- GUARD-023: the token fits on chain ------------------------
+    //  EIP-170 caps deployed runtime code at 24,576 bytes and Arbitrum
+    //  Nitro enforces it. `forge test` does not, so without this the
+    //  suite happily goes green over a contract that cannot be
+    //  deployed - which is exactly what happened before this pass.
+    function testGUARD023_RuntimeCodeIsUnderEip170() public view {
+        uint256 size = address(obscura).code.length;
+        assertLe(size, 24_576, "Obscura runtime code exceeds the EIP-170 limit");
+        uint256 verifierSize = address(obscura.WOTS_VERIFIER()).code.length;
+        assertLe(verifierSize, 24_576, "verifier runtime code exceeds the EIP-170 limit");
+    }
+}
+
+/// @notice Re-enters `pqcTransfer` from the ERC-1363 callback.
+contract ReentrantPqcVault is IERC1363Receiver {
+    Obscura private immutable TOKEN;
+
+    constructor(Obscura token) {
+        TOKEN = token;
+    }
+
+    function onTransferReceived(address, address, uint256, bytes calldata) external override returns (bytes4) {
+        Obscura.WotsProof memory empty;
+        TOKEN.pqcTransfer(address(this), 1, empty);
+        return IERC1363Receiver.onTransferReceived.selector;
     }
 }

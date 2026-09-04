@@ -44,6 +44,21 @@ async function main() {
     console.log(`\nConnected Wallet: ${deployerAddress}`);
     console.log("Preparing deployment transaction for Obscura ($OBS)...");
 
+    // EIP-170: Arbitrum Nitro rejects runtime code above 24,576 bytes.
+    // This contract was 1,513 bytes over the limit before the WOTS+
+    // verifier was split into its own runtime, and `forge test` does not
+    // enforce the limit, so the check belongs here too - a failed deploy
+    // on Arbitrum costs real gas and returns no useful error.
+    const MAX_RUNTIME_CODE = 24576;
+    const runtimeSize = (tokenArtifact.deployedBytecode.object.replace(/^0x/, "").length) / 2;
+    console.log(`Runtime code size: ${runtimeSize} bytes (EIP-170 limit ${MAX_RUNTIME_CODE})`);
+    if (runtimeSize > MAX_RUNTIME_CODE) {
+        throw new Error(
+            `Obscura runtime code is ${runtimeSize} bytes, ${runtimeSize - MAX_RUNTIME_CODE} over the EIP-170 limit. ` +
+            `Refusing to broadcast a deployment that Arbitrum will reject.`
+        );
+    }
+
     const factory = new ethers.ContractFactory(
         tokenArtifact.abi,
         tokenArtifact.bytecode.object,
@@ -68,10 +83,17 @@ async function main() {
     await contract.waitForDeployment();
     const contractAddress = await contract.getAddress();
 
+    // The token deploys its own WOTS+ verifier in its constructor; report
+    // it so the deployer can verify both runtimes on Arbiscan.
+    const deployed = new ethers.Contract(contractAddress, tokenArtifact.abi, provider);
+    const wotsVerifier = await deployed.WOTS_VERIFIER();
+
     console.log(`\n==========================================`);
     console.log(`Deployment Successful!`);
     console.log(`Obscura ($OBS) Address: ${contractAddress}`);
-    console.log(`==========================================\n`);
+    console.log(`PqcWotsVerifier Address: ${wotsVerifier}`);
+    console.log(`==========================================`);
+    console.log(`Next: tools/stamp-token-address.sh ${contractAddress}\n`);
 
     process.exit(0);
 }

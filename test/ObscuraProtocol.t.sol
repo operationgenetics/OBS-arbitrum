@@ -110,8 +110,17 @@ contract ReentrantDAI {
         _bal[to] += amount;
         emit Transfer(msg.sender, to, amount);
         if (armed && msg.sender == target) {
-            (bool ok, bytes memory ret) = target.call(abi.encodeWithSignature("exitToDAI(uint256)", reenterAmount));
-            require(ok, string(ret));
+            (bool ok, bytes memory ret) =
+                target.call(abi.encodeWithSignature("exitToDAI(uint256,uint256)", reenterAmount, uint256(0)));
+            // Bubble the raw revert data. Wrapping it in `string(ret)`
+            // erased the custom-error selector, which left the test
+            // asserting only that *something* reverted - it would have
+            // passed just as happily on a mistyped selector.
+            if (!ok) {
+                assembly ("memory-safe") {
+                    revert(add(32, ret), mload(ret))
+                }
+            }
         }
         return true;
     }
@@ -125,7 +134,7 @@ contract ReentrantDAI {
         _bal[to] += amount;
         emit Transfer(from, to, amount);
         if (armed && to == target) {
-            (bool ok,) = target.call(abi.encodeWithSignature("exitToDAI(uint256)", reenterAmount));
+            (bool ok,) = target.call(abi.encodeWithSignature("exitToDAI(uint256,uint256)", reenterAmount, uint256(0)));
             ok;
         }
         return true;
@@ -238,11 +247,33 @@ contract ObscuraTest is Test {
         dai = MockDAI(ARBITRUM_DAI_MAINNET);
     }
 
+    // -----------------------------------------------------------------
+    //  Curve reference implementation
+    //
+    //  The exact integral, with no intermediate rounding, and the
+    //  contract's deliberate rounding direction: buys up, payouts down.
+    //  Evaluating the price at each endpoint first (the old form) floors
+    //  it, which makes the curve a step function and breaks the trapezoid
+    //  identity across a split trade.
+    // -----------------------------------------------------------------
+    function _integralNum(uint256 lo, uint256 hi, uint256 amount) internal pure returns (uint256) {
+        return amount * ((2 * 1e12 * 1e18) + (1e6 * (lo + hi)));
+    }
+
+    function _refCost(uint256 supply, uint256 amount) internal pure returns (uint256) {
+        uint256 den = 2 * 1e18 * 1e18;
+        return (_integralNum(supply, supply + amount, amount) + den - 1) / den; // ceil
+    }
+
+    function _refReturn(uint256 supply, uint256 amount) internal pure returns (uint256) {
+        return _integralNum(supply - amount, supply, amount) / (2 * 1e18 * 1e18); // floor
+    }
+
     function _buyAs(address who, uint256 obsAmount) internal {
         uint256 cost = obscura.getCostForTokens(obsAmount);
         vm.startPrank(who);
         dai.approve(address(obscura), cost);
-        obscura.buyWithDAI(obsAmount);
+        obscura.buyWithDAI(obsAmount, type(uint256).max);
         vm.stopPrank();
     }
 
@@ -254,14 +285,13 @@ contract ObscuraTest is Test {
         return _buildHybridDigestFor(obscura, signer, keyHash, actionHash, pqcNonce);
     }
 
-    function _buildHybridDigestFor(
-        Obscura token,
-        address signer,
-        bytes32 keyHash,
-        bytes32 actionHash,
-        uint256 pqcNonce
-    ) internal view returns (bytes32) {
-        bytes32 typehash = keccak256("HybridPQC(address signer,bytes32 hybridKeyHash,bytes32 actionHash,uint256 pqcNonce)");
+    function _buildHybridDigestFor(Obscura token, address signer, bytes32 keyHash, bytes32 actionHash, uint256 pqcNonce)
+        internal
+        view
+        returns (bytes32)
+    {
+        bytes32 typehash =
+            keccak256("HybridPQC(address signer,bytes32 hybridKeyHash,bytes32 actionHash,uint256 pqcNonce)");
         bytes32 structHash = keccak256(abi.encode(typehash, signer, keyHash, actionHash, pqcNonce));
         bytes32 domainSeparator = keccak256(
             abi.encode(
@@ -338,7 +368,7 @@ contract ObscuraTest is Test {
         dai.mint(user, cost);
         vm.startPrank(user);
         dai.approve(address(obscura), cost);
-        obscura.buyWithDAI(remaining);
+        obscura.buyWithDAI(remaining, type(uint256).max);
         vm.stopPrank();
         assertEq(obscura.totalSupply(), obscura.MAX_SUPPLY());
     }
@@ -346,7 +376,7 @@ contract ObscuraTest is Test {
     function testCAP002_OverflowingBuyReverts() public {
         uint256 remaining = obscura.MAX_SUPPLY() - obscura.totalSupply();
         vm.expectRevert();
-        obscura.buyWithDAI(remaining + 1);
+        obscura.buyWithDAI(remaining + 1, type(uint256).max);
     }
 
     function testCAP003_AllMintPathsEnforced() public {
@@ -356,12 +386,12 @@ contract ObscuraTest is Test {
         dai.mint(user, cost);
         vm.startPrank(user);
         dai.approve(address(obscura), cost);
-        obscura.buyWithDAI(remaining);
+        obscura.buyWithDAI(remaining, type(uint256).max);
         vm.stopPrank();
         assertEq(obscura.totalSupply(), obscura.cap());
         vm.startPrank(user);
         vm.expectRevert();
-        obscura.buyWithDAI(1);
+        obscura.buyWithDAI(1, type(uint256).max);
         vm.stopPrank();
     }
 
@@ -420,7 +450,7 @@ contract ObscuraTest is Test {
         uint256 balBefore = obscura.balanceOf(user);
         uint256 supplyBefore = obscura.totalSupply();
         vm.prank(user);
-        obscura.exitToDAI(1_000 * 1e18);
+        obscura.exitToDAI(1_000 * 1e18, 0);
         assertEq(obscura.balanceOf(user), balBefore - 1_000 * 1e18);
         assertEq(obscura.totalSupply(), supplyBefore - 1_000 * 1e18);
     }
@@ -429,10 +459,10 @@ contract ObscuraTest is Test {
         _buyAs(user, 5_000 * 1e18);
         assertEq(obscura.totalBurned(), 0);
         vm.prank(user);
-        obscura.exitToDAI(1_000 * 1e18);
+        obscura.exitToDAI(1_000 * 1e18, 0);
         assertEq(obscura.totalBurned(), 1_000 * 1e18);
         vm.prank(user);
-        obscura.exitToDAI(1_000 * 1e18);
+        obscura.exitToDAI(1_000 * 1e18, 0);
         assertEq(obscura.totalBurned(), 2_000 * 1e18);
     }
 
@@ -446,7 +476,7 @@ contract ObscuraTest is Test {
             dai.mint(address(obscura), fullPayout - daiContractBefore);
         }
         vm.prank(user);
-        obscura.exitToDAI(5_000 * 1e18);
+        obscura.exitToDAI(5_000 * 1e18, 0);
         assertEq(obscura.totalBurned(), 5_000 * 1e18);
         assertEq(obscura.totalSupply(), supplyBefore - 5_000 * 1e18);
         assertEq(obscura.totalMinted() - obscura.totalBurned(), obscura.totalSupply());
@@ -463,7 +493,7 @@ contract ObscuraTest is Test {
         uint256 daiContractBefore = dai.balanceOf(address(obscura));
         uint256 obsBefore = obscura.balanceOf(user);
         vm.prank(user);
-        obscura.exitToDAI(1_000 * 1e18);
+        obscura.exitToDAI(1_000 * 1e18, 0);
         assertEq(obscura.balanceOf(user), obsBefore - 1_000 * 1e18);
         assertEq(dai.balanceOf(user), daiUserBefore + expectedPayout);
         assertEq(dai.balanceOf(address(obscura)), daiContractBefore - expectedPayout);
@@ -476,7 +506,7 @@ contract ObscuraTest is Test {
         uint256 daiContractBefore = dai.balanceOf(address(obscura));
         uint256 expectedPayout = obscura.getReturnForTokens(2_500 * 1e18);
         vm.prank(user);
-        obscura.exitToDAI(2_500 * 1e18);
+        obscura.exitToDAI(2_500 * 1e18, 0);
         assertEq(daiContractBefore - dai.balanceOf(address(obscura)), expectedPayout);
         assertEq(dai.balanceOf(user) - daiUserBefore, expectedPayout);
         assertEq(obscura.totalSupply(), obscura.INITIAL_MINT() + 2_500 * 1e18);
@@ -487,10 +517,10 @@ contract ObscuraTest is Test {
         _buyAs(user, 5_000 * 1e18);
         vm.expectRevert();
         vm.prank(user);
-        obscura.exitToDAI(0);
+        obscura.exitToDAI(0, 0);
         vm.expectRevert();
         vm.prank(user);
-        obscura.exitToDAI(100_000 * 1e18);
+        obscura.exitToDAI(100_000 * 1e18, 0);
     }
 
     function testEXIT003b_FailedDAITTransferReverts() public {
@@ -503,13 +533,13 @@ contract ObscuraTest is Test {
         vm.startPrank(user);
         replacementDai.approve(address(obscura), cost);
         vm.expectRevert();
-        obscura.buyWithDAI(1_000 * 1e18);
+        obscura.buyWithDAI(1_000 * 1e18, type(uint256).max);
         vm.stopPrank();
     }
 
     function testEXIT003c_ZeroAmountReverts() public {
         vm.expectRevert();
-        obscura.exitToDAI(0);
+        obscura.exitToDAI(0, 0);
     }
 
     function testEXIT003d_InvalidRecipientIsNotARisk() public {
@@ -517,7 +547,7 @@ contract ObscuraTest is Test {
         uint256 userDaiBefore = dai.balanceOf(user);
         uint256 expectedPayout = obscura.getReturnForTokens(500 * 1e18);
         vm.prank(user);
-        obscura.exitToDAI(500 * 1e18);
+        obscura.exitToDAI(500 * 1e18, 0);
         assertEq(dai.balanceOf(user) - userDaiBefore, expectedPayout);
         assertEq(dai.balanceOf(attacker), 0);
     }
@@ -535,7 +565,7 @@ contract ObscuraTest is Test {
         etched.mint(user, cost);
         vm.startPrank(user);
         etched.approve(address(obscura), cost);
-        obscura.buyWithDAI(2_000 * 1e18);
+        obscura.buyWithDAI(2_000 * 1e18, type(uint256).max);
         vm.stopPrank();
         assertEq(obscura.balanceOf(user), 2_000 * 1e18);
         etched.mint(address(obscura), 10_000_000 * 1e18);
@@ -543,49 +573,41 @@ contract ObscuraTest is Test {
         etched.setReenterAmount(1_000 * 1e18);
         etched.arm();
         vm.prank(user);
-        vm.expectRevert();
-        obscura.exitToDAI(1_000 * 1e18);
+        // Specifically the guard, not merely "some revert".
+        vm.expectRevert(ReentrancyGuard.ReentrancyGuardReentrantCall.selector);
+        obscura.exitToDAI(1_000 * 1e18, 0);
     }
 
     // =====================================================================
     //  CURVE-001..006
     // =====================================================================
 
-    function testCURVE001_PriceAtZeroSupply() public {
+    function testCURVE001_PriceAtZeroSupply() public view {
         uint256 s = obscura.totalSupply();
-        uint256 startPrice = 1e12 + ((s * 1e6) / 1e18);
-        uint256 endPrice = 1e12 + (((s + 1) * 1e6) / 1e18);
-        uint256 expected = (1 * (startPrice + endPrice) / 2) / 1e18;
-        assertEq(obscura.getCostForTokens(1), expected);
+        assertEq(obscura.getCostForTokens(1), _refCost(s, 1));
+        // One OBS-wei costs at least one DAI-wei: buys round up, so dust
+        // can never be minted for free.
+        assertEq(obscura.getCostForTokens(1), 1);
     }
 
     function testCURVE002_PriceAtInitialSupply() public {
         uint256 amt = 1_000 * 1e18;
         uint256 s = obscura.totalSupply();
-        uint256 startPrice = 1e12 + ((s * 1e6) / 1e18);
-        uint256 endPrice = 1e12 + (((s + amt) * 1e6) / 1e18);
-        uint256 expected = (amt * (startPrice + endPrice) / 2) / 1e18;
-        assertEq(obscura.getCostForTokens(amt), expected);
+        assertEq(obscura.getCostForTokens(amt), _refCost(s, amt));
         assertTrue(obscura.getCostForTokens(amt) > 0);
     }
 
     function testCURVE003_BuyCalculation() public {
         uint256 amt = 7_777 * 1e18;
         uint256 s = obscura.totalSupply();
-        uint256 startPrice = 1e12 + ((s * 1e6) / 1e18);
-        uint256 endPrice = 1e12 + (((s + amt) * 1e6) / 1e18);
-        uint256 expected = (amt * (startPrice + endPrice) / 2) / 1e18;
-        assertEq(obscura.getCostForTokens(amt), expected);
+        assertEq(obscura.getCostForTokens(amt), _refCost(s, amt));
     }
 
     function testCURVE004_SellCalculation() public {
         uint256 amt = 3_333 * 1e18;
         _buyAs(user, amt);
         uint256 s = obscura.totalSupply();
-        uint256 startPrice = 1e12 + ((s * 1e6) / 1e18);
-        uint256 endPrice = 1e12 + (((s - amt) * 1e6) / 1e18);
-        uint256 expected = (amt * (startPrice + endPrice) / 2) / 1e18;
-        assertEq(obscura.getReturnForTokens(amt), expected);
+        assertEq(obscura.getReturnForTokens(amt), _refReturn(s, amt));
     }
 
     function testCURVE005_MaximumSupplyBoundary() public {
@@ -596,11 +618,11 @@ contract ObscuraTest is Test {
         dai.mint(user, cost);
         vm.startPrank(user);
         dai.approve(address(obscura), cost);
-        obscura.buyWithDAI(remaining);
+        obscura.buyWithDAI(remaining, type(uint256).max);
         vm.stopPrank();
         assertEq(obscura.totalSupply(), obscura.MAX_SUPPLY());
         vm.expectRevert();
-        obscura.buyWithDAI(1);
+        obscura.buyWithDAI(1, type(uint256).max);
         vm.expectRevert();
         obscura.getCostForTokens(1);
     }
@@ -611,7 +633,7 @@ contract ObscuraTest is Test {
         vm.startPrank(user);
         dai.approve(address(obscura), type(uint256).max);
         vm.expectRevert();
-        obscura.buyWithDAI(remaining + 1);
+        obscura.buyWithDAI(remaining + 1, type(uint256).max);
         vm.stopPrank();
     }
 
@@ -622,7 +644,7 @@ contract ObscuraTest is Test {
         vm.prank(recipient);
         fresh.transfer(user, wei_);
         vm.prank(user);
-        fresh.exitToDAI(wei_);
+        fresh.exitToDAI(wei_, 0);
         assertEq(fresh.totalBurned(), wei_);
     }
 
@@ -651,7 +673,9 @@ contract ObscuraTest is Test {
     function testPQC001b_UnregisteredKeyFails() public {
         // With verifier set, an unregistered key must still fail.
         ObscuraWithVerifier v = new ObscuraWithVerifier(pqVerifierWallet);
-        bytes memory sig = _signHybrid(userPriv, _buildHybridDigestFor(v, userWallet, bytes32(uint256(0xDEADBEEF)), keccak256("X"), 0));
+        bytes memory sig = _signHybrid(
+            userPriv, _buildHybridDigestFor(v, userWallet, bytes32(uint256(0xDEADBEEF)), keccak256("X"), 0)
+        );
         vm.expectRevert(Obscura.UnregisteredPqcKey.selector);
         v.verifyHybridSignature(userWallet, keccak256("X"), sig, sig);
     }
@@ -761,8 +785,12 @@ contract ObscuraTest is Test {
         }
         bytes32 sHi = bytes32(secp256k1n - uint256(sOrig));
         bytes memory malleable = new bytes(65);
-        for (uint256 i = 0; i < 32; i++) malleable[i] = userSig[i];
-        for (uint256 i = 0; i < 32; i++) malleable[32 + i] = sHi[i];
+        for (uint256 i = 0; i < 32; i++) {
+            malleable[i] = userSig[i];
+        }
+        for (uint256 i = 0; i < 32; i++) {
+            malleable[32 + i] = sHi[i];
+        }
         malleable[64] = userSig[64];
         vm.expectRevert(Obscura.MalleableSignature.selector);
         v.verifyHybridSignature(userWallet, msgHash, malleable, verifierSig);
@@ -878,7 +906,9 @@ contract ObscuraTest is Test {
         uint256 nonce,
         uint256 deadline
     ) internal view returns (bytes32) {
-        bytes32 typehash = keccak256("Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)");
+        bytes32 typehash = keccak256(
+            "Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)"
+        );
         bytes32 structHash = keccak256(abi.encode(typehash, owner, spender, value, nonce, deadline));
         bytes32 domainSeparator = token.DOMAIN_SEPARATOR();
         return MessageHashUtils.toTypedDataHash(domainSeparator, structHash);
@@ -1100,11 +1130,11 @@ contract ObscuraTest is Test {
         assertEq(obscura.daiReserve(), 0);
         vm.expectRevert();
         vm.prank(recipient);
-        obscura.exitToDAI(sellAmt);
+        obscura.exitToDAI(sellAmt, 0);
         dai.mint(address(obscura), ret);
         assertEq(obscura.daiReserve(), ret);
         vm.prank(recipient);
-        obscura.exitToDAI(sellAmt);
+        obscura.exitToDAI(sellAmt, 0);
         assertEq(obscura.daiReserve(), 0);
         assertEq(obscura.totalBurned(), sellAmt);
     }
@@ -1132,7 +1162,7 @@ contract ObscuraTest is Test {
         _buyAs(user, 5_000 * 1e18);
         dai.mint(address(obscura), obscura.getReturnForTokens(2_000 * 1e18));
         vm.prank(user);
-        obscura.exitToDAI(2_000 * 1e18);
+        obscura.exitToDAI(2_000 * 1e18, 0);
         assertEq(obscura.totalBurnedView(), 2_000 * 1e18);
         assertEq(obscura.totalBurnedView(), obscura.totalBurned());
     }
@@ -1274,13 +1304,13 @@ contract ObscuraTest is Test {
         dai.mint(user, cost);
         vm.startPrank(user);
         dai.approve(address(obscura), cost);
-        obscura.buyWithDAI(remaining);
+        obscura.buyWithDAI(remaining, type(uint256).max);
         vm.stopPrank();
         assertEq(obscura.totalSupply(), obscura.MAX_SUPPLY());
         // One more wei of buy must revert.
         vm.startPrank(user);
         vm.expectRevert();
-        obscura.buyWithDAI(1);
+        obscura.buyWithDAI(1, type(uint256).max);
         vm.stopPrank();
     }
 
@@ -1295,7 +1325,7 @@ contract ObscuraTest is Test {
         vm.startPrank(user);
         dai.approve(address(obscura), type(uint256).max);
         vm.expectRevert();
-        obscura.buyWithDAI(remaining + 1);
+        obscura.buyWithDAI(remaining + 1, type(uint256).max);
         // Also check that a buy of (2 * remaining) -- which would
         // be 2x the available supply -- reverts.  The previous
         // version of this test tried `remaining - 100 * 1e18`, which
@@ -1304,12 +1334,12 @@ contract ObscuraTest is Test {
         // confirm that *any* over-cap buy reverts, even one much
         // larger than the remaining capacity.
         vm.expectRevert();
-        obscura.buyWithDAI(2 * remaining);
+        obscura.buyWithDAI(2 * remaining, type(uint256).max);
         // And another over-cap buy that lands a few OBS past the
         // cap (not 1 wei, to be robust to off-by-one in any cap
         // implementation).
         vm.expectRevert();
-        obscura.buyWithDAI(remaining + 5_000 * 1e18);
+        obscura.buyWithDAI(remaining + 5_000 * 1e18, type(uint256).max);
         vm.stopPrank();
     }
 
@@ -1330,7 +1360,7 @@ contract ObscuraTest is Test {
         // Step 2: Burn 2000 of it.
         dai.mint(address(obscura), obscura.getReturnForTokens(2_000 * 1e18));
         vm.prank(user);
-        obscura.exitToDAI(2_000 * 1e18);
+        obscura.exitToDAI(2_000 * 1e18, 0);
         assertEq(obscura.totalBurned(), 2_000 * 1e18);
         // totalSupply should now be INITIAL + 5000 - 2000 =
         // 100,000,000,000 + 3,000 = 100,000,003,000 OBS.
@@ -1347,7 +1377,7 @@ contract ObscuraTest is Test {
         dai.mint(user, cost);
         vm.startPrank(user);
         dai.approve(address(obscura), cost);
-        obscura.buyWithDAI(remaining);
+        obscura.buyWithDAI(remaining, type(uint256).max);
         vm.stopPrank();
         assertEq(obscura.totalSupply(), obscura.MAX_SUPPLY());
 
@@ -1374,7 +1404,7 @@ contract ObscuraTest is Test {
         // Burn it all.
         dai.mint(address(obscura), obscura.getReturnForTokens(1_000 * 1e18));
         vm.prank(user);
-        obscura.exitToDAI(1_000 * 1e18);
+        obscura.exitToDAI(1_000 * 1e18, 0);
         assertEq(obscura.totalBurned(), 1_000 * 1e18);
         assertEq(obscura.totalSupply(), 100_000_000_000 * 1e18);
         // Mint the contract all the way to the cap.
@@ -1383,7 +1413,7 @@ contract ObscuraTest is Test {
         dai.mint(user, cost);
         vm.startPrank(user);
         dai.approve(address(obscura), cost);
-        obscura.buyWithDAI(remaining);
+        obscura.buyWithDAI(remaining, type(uint256).max);
         vm.stopPrank();
         assertEq(obscura.totalSupply(), obscura.MAX_SUPPLY());
         // Invariant still holds.
@@ -1428,9 +1458,61 @@ contract ObscuraTest is Test {
         assertEq(obscura.totalBurned(), 0);
         dai.mint(address(obscura), obscura.getReturnForTokens(1_000 * 1e18));
         vm.prank(user);
-        obscura.exitToDAI(1_000 * 1e18);
+        obscura.exitToDAI(1_000 * 1e18, 0);
         assertEq(obscura.totalBurned(), 1_000 * 1e18);
         assertEq(obscura.totalMinted(), obscura.INITIAL_MINT() + buyAmount);
+    }
+
+    // ---- CURVE-007: the integral rounds once, and in the right way ---
+    //  The price curve is affine, so the integral over [s, s+a] is exact.
+    //  Evaluating P at each endpoint first floors it, which (a) misprices
+    //  a trade and (b) makes P a step function, breaking the trapezoid
+    //  identity across a split trade. The contract folds every scale into
+    //  one division, and rounds buys up so the reserve is never the side
+    //  that loses the fraction.
+    function testCURVE007_IntegralRoundsOnceAtTheEnd() public view {
+        uint256 s = obscura.totalSupply();
+        uint256 amount = 2_000_001 * 1e12;
+
+        assertEq(obscura.getCostForTokens(amount), _refCost(s, amount), "buy must be the exact integral, rounded up");
+
+        // The old endpoint-flooring form, for contrast: it disagrees here.
+        uint256 loPrice = 1e12 + ((s * 1e6) / 1e18);
+        uint256 hiPrice = 1e12 + (((s + amount) * 1e6) / 1e18);
+        uint256 flooredEndpoints = (amount * ((loPrice + hiPrice) / 2)) / 1e18;
+        assertGt(obscura.getCostForTokens(amount), flooredEndpoints, "must not use the truncated-mean form");
+    }
+
+    // ---- CURVE-008: a round trip can only lose, never gain -----------
+    //  Both legs integrate the same interval, so the only difference is
+    //  the rounding direction: at most 1 DAI-wei, always in the reserve's
+    //  favour. If this ever inverted, cycling would extract value.
+    function testCURVE008_RoundTripCannotProfit() public {
+        uint256 amount = 2_000_001 * 1e12;
+        uint256 cost = obscura.getCostForTokens(amount);
+        _buyAs(user, amount);
+        uint256 back = obscura.getReturnForTokens(amount);
+
+        assertLe(back, cost, "a round trip must never pay out more than it took in");
+        assertLe(cost - back, 1, "and must not lose more than one DAI-wei to rounding");
+    }
+
+    // ---- CURVE-009: the solvency disclosure uses the same integral --
+    //  `curveLiabilities()` is what `reserveBackingRatioBps()` divides
+    //  into the reserve. If it integrates differently from the curve
+    //  that actually pays exits, the disclosed backing ratio is wrong.
+    function testCURVE009_LiabilitiesMatchTheCurveThatPaysExits() public {
+        _buyAs(user, 2_000_001 * 1e12);
+        uint256 s = obscura.totalSupply();
+
+        uint256 loPrice = 1e12;
+        uint256 hiPrice = 1e12 + ((s * 1e6) / 1e18);
+        uint256 exact = (s * (loPrice + hiPrice)) / 2 / 1e18;
+
+        assertEq(obscura.curveLiabilities(), exact, "liabilities must be the exact integral over [0, supply]");
+        // Redeeming the entire supply is that same integral, so the two
+        // must agree exactly.
+        assertEq(obscura.getReturnForTokens(s), obscura.curveLiabilities(), "liabilities must equal a full redemption");
     }
 }
 
@@ -1530,6 +1612,7 @@ contract RevertingERC1363Receiver is IERC1363Receiver {
     function onTransferReceived(address, address, uint256, bytes calldata) external pure override returns (bytes4) {
         revert("RECEIVER_REFUSED");
     }
+
     function supportsInterface(bytes4) external pure returns (bool) {
         return true;
     }
@@ -1541,6 +1624,7 @@ contract NoDataERC1363Receiver is IERC1363Receiver {
             revert(0, 0)
         }
     }
+
     function supportsInterface(bytes4) external pure returns (bool) {
         return true;
     }
@@ -1550,6 +1634,7 @@ contract BadReturnERC1363Receiver is IERC1363Receiver {
     function onTransferReceived(address, address, uint256, bytes calldata) external pure override returns (bytes4) {
         return bytes4(0xDEADBEEF);
     }
+
     function supportsInterface(bytes4) external pure returns (bool) {
         return true;
     }
@@ -1559,6 +1644,7 @@ contract RevertingERC1363Spender is IERC1363Spender {
     function onApprovalReceived(address, uint256, bytes calldata) external pure override returns (bytes4) {
         revert("SPENDER_REFUSED");
     }
+
     function supportsInterface(bytes4) external pure returns (bool) {
         return true;
     }
@@ -1662,11 +1748,12 @@ contract ObscuraHardeningTest is Test {
     /// @dev A round trip through the curve at unchanged supply is
     ///      value-neutral: the buy and the exit integrate the same
     ///      affine segment, so there is no round-trip arbitrage.
-    function testSLIP004_RoundTripIsValueNeutral() public {
+    function testSLIP004_RoundTripCannotProfit() public {
         uint256 amount = 250_000 ether;
         uint256 cost = _buy(alice, amount);
         uint256 back = obscura.getReturnForTokens(amount);
-        assertEq(back, cost, "buy and exit must integrate the same interval");
+        assertLe(back, cost, "buy and exit integrate the same interval; rounding favours the reserve");
+        assertLe(cost - back, 1, "the spread is rounding only");
     }
 
     // =================================================================

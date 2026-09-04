@@ -46,23 +46,16 @@ library PqcWotsPlus {
     uint256 public constant WOTS_L1 = 128;
     uint256 public constant WOTS_L2 = 5;
     uint256 public constant WOTS_L = 133;
-    /// @notice Standard tree size for on-chain PQC-WOTS+ in this
-    ///         contract: 2^20 leaves (1,048,576), Merkle proof length 20.
-    ///         This is the upper bound enforced by the on-chain
-    ///         verifier (the user may register a tree of any
-    ///         power-of-two size up to this value).
-    uint256 public constant WOTS_TREE_LEAVES = 1048576;
-    uint256 public constant WOTS_TREE_HEIGHT = 20;
-    /// @notice Lower bound for a user-registered tree: 2^4 = 16
-    ///         leaves.  Anything smaller offers no useful
-    ///         one-time-signature capacity.
-    uint256 public constant WOTS_TREE_LEAVES_MIN = 16;
+    /// @dev Tree-size bounds are not defined here. `Obscura` owns them
+    ///      (`WOTS_MIN_TREE_HEIGHT` / `WOTS_MAX_TREE_HEIGHT`) because it is
+    ///      the contract that stores a registered height and enforces that
+    ///      every later proof is exactly that long. Duplicating them in the
+    ///      stateless verifier would create two sources of truth.
 
     // -----------------------------------------------------------------
     //  Custom errors
     // -----------------------------------------------------------------
     error BadWotsLength();
-    error BadMerkleLength();
     error WotsChainMismatch();
     error MerkleProofMismatch();
     error LeafAlreadyUsed();
@@ -88,13 +81,11 @@ library PqcWotsPlus {
     ///                   iterated hash chain from the corresponding
     ///                   element of `sigma`, and the digit constraints
     ///                   hold.
-    function verifyWots(
-        bytes32[] memory M,
-        bytes32[] memory sigma,
-        bytes32[] memory pk,
-        bytes32[] memory r,
-        uint256 k
-    ) internal pure returns (bool ok) {
+    function verifyWots(bytes32[] memory M, bytes32[] memory sigma, bytes32[] memory pk, bytes32[] memory r, uint256 k)
+        internal
+        pure
+        returns (bool ok)
+    {
         // Length checks
         if (M.length != WOTS_L1) revert BadWotsLength();
         if (sigma.length != WOTS_L) revert BadWotsLength();
@@ -138,13 +129,11 @@ library PqcWotsPlus {
     ///         The XOR with the per-step bitmask `r` is the WOTS+
     ///         "randomized" chaining that prevents a Grover-style
     ///         key-recovery attack from breaking the chain.
-    function _chain(
-        bytes32 x,
-        uint256 i,
-        uint256 startInd,
-        bytes32[] memory r,
-        uint256 k
-    ) internal pure returns (bytes32) {
+    function _chain(bytes32 x, uint256 i, uint256 startInd, bytes32[] memory r, uint256 k)
+        internal
+        pure
+        returns (bytes32)
+    {
         bytes32 result = x;
         for (uint256 j = 0; j < i; ++j) {
             result = keccak256(abi.encodePacked(result ^ r[startInd + j], k));
@@ -165,11 +154,7 @@ library PqcWotsPlus {
     /// @notice Compute the Merkle root from a leaf, a sibling path,
     ///         and a leaf index.  Returns the root; the caller
     ///         compares it to the registered root.
-    function rootFromProof(
-        bytes32 leaf,
-        bytes32[] memory proof,
-        uint256 index
-    ) internal pure returns (bytes32) {
+    function rootFromProof(bytes32 leaf, bytes32[] memory proof, uint256 index) internal pure returns (bytes32) {
         bytes32 hash = leaf;
         for (uint256 i = 0; i < proof.length; ++i) {
             if (index & 1 == 0) {
@@ -197,61 +182,20 @@ library PqcWotsPlus {
 
     /// @notice Convenience verifier.  Returns true iff the leaf is
     ///         included in the tree with the given root.
-    function verifyMerkleProof(
-        bytes32 root,
-        bytes32 leaf,
-        bytes32[] memory proof,
-        uint256 index
-    ) internal pure returns (bool) {
+    function verifyMerkleProof(bytes32 root, bytes32 leaf, bytes32[] memory proof, uint256 index)
+        internal
+        pure
+        returns (bool)
+    {
         return rootFromProof(leaf, proof, index) == root;
     }
 
     /// @notice Compute the WOTS+ leaf commitment:
     ///         leaf = keccak256(r, k, pk).
     ///         This is what gets stored in the user's Merkle tree.
-    function leafCommitment(
-        bytes32[] memory r,
-        uint256 k,
-        bytes32[] memory pk
-    ) internal pure returns (bytes32) {
+    function leafCommitment(bytes32[] memory r, uint256 k, bytes32[] memory pk) internal pure returns (bytes32) {
         if (r.length != WOTS_W_MINUS_1) revert BadWotsLength();
         if (pk.length != WOTS_L) revert BadWotsLength();
         return keccak256(abi.encodePacked(r, k, pk));
-    }
-
-    /// @notice End-to-end WOTS+ verification bound to a specific
-    ///         actionHash.  The contract:
-    ///           1. Re-derives the 128-digit base-4 encoding M of
-    ///              actionHash on-chain (so the user cannot lie
-    ///              about which action is being authorised).
-    ///           2. Verifies the WOTS+ signature (real hash chain).
-    ///           3. Recomputes the WOTS+ leaf commitment
-    ///              `keccak256(r, k, pk)` and verifies the Merkle
-    ///              proof against the user's registered root.
-    ///         This is the canonical entry point used by Obscura
-    ///         for its on-chain PQC auth path.
-    /// @param merkleProof  The Merkle proof siblings.  Length must
-    ///                     be in (0, WOTS_TREE_HEIGHT] and must match
-    ///                     the depth of the tree the user built.
-    function verifyWotsBound(
-        bytes32 actionHash,
-        bytes32[] memory sigma,
-        bytes32[] memory pk,
-        bytes32[] memory r,
-        uint256 k,
-        bytes32 merkleRoot,
-        bytes32[] memory merkleProof,
-        uint256 leafIndex
-    ) internal pure returns (bool ok) {
-        // (1) WOTS+ signature verification on the *actionHash*.
-        bytes32[] memory M = encodeMessageBase4(actionHash);
-        if (!verifyWots(M, sigma, pk, r, k)) return false;
-
-        // (2) Merkle proof verification.
-        bytes32 leaf = leafCommitment(r, k, pk);
-        if (merkleRoot == bytes32(0)) return false;
-        if (leafIndex >= WOTS_TREE_LEAVES) return false; // safety; caller also checks
-        if (merkleProof.length == 0 || merkleProof.length > WOTS_TREE_HEIGHT) return false;
-        return verifyMerkleProof(merkleRoot, leaf, merkleProof, leafIndex);
     }
 }

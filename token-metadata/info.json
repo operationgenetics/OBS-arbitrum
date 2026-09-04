@@ -2,7 +2,8 @@
     "name": "Obscura",
     "symbol": "OBS",
     "decimals": 18,
-    "address": "0xD019d92FC1Ec94aE73167A21F949a0c4b8544A29",
+    "address": "0x0000000000000000000000000000000000000000",
     "chainId": 42161,
-    "logoURI": "https://cloudflare-ipfs.com/ipfs/bafybeiecpsmhrbrw75xd2did3fhwp4ybgetah7lu3v3wy6vgrogarbq2lq"
+    "logoURI": "https://ipfs.io/ipfs/bafybeiecpsmhrbrw75xd2did3fhwp4ybgetah7lu3v3wy6vgrogarbq2lq",
+    "_address_note": "Placeholder. Run tools/stamp-token-address.sh <deployed address> after deploying this source."
 }

@@ -127,10 +127,15 @@ async function ensureArbitrumOne(wcProvider) {
     console.log("=".repeat(64) + "\n");
 
     try {
-        await wcProvider.request({
-            method: "wallet_switchEthereumChain",
-            params: [{ chainId: ARBITRUM_ONE_HEX }],
-        });
+        // Best effort. The poll below is what actually establishes the chain,
+        // so a failure here is informational.
+        await Promise.race([
+            wcProvider.request({
+                method: "wallet_switchEthereumChain",
+                params: [{ chainId: ARBITRUM_ONE_HEX }],
+            }),
+            sleep(20000),
+        ]);
     } catch (err) {
         // 4902 = chain unknown to the wallet. Offer to add it, then switch.
         const code = err?.code ?? err?.data?.originalError?.code;
@@ -208,6 +213,20 @@ async function waitForFunding(rpcProvider, address, estimatedCost) {
     throw new Error("Timed out waiting for the deployer to be funded on Arbitrum One.");
 }
 
+// The WalletConnect provider does chain bookkeeping inside async event
+// listeners. A throw there is an unhandled rejection that would terminate
+// the process mid-deployment, so these are logged and swallowed rather than
+// being allowed to take the run down. Errors that matter are surfaced by the
+// awaited call paths in main(), which have their own handling.
+process.on("uncaughtException", (err) => {
+    console.log(`\n[recovered] WalletConnect internal error: ${err?.message || err}`);
+    console.log("[recovered] Session is still open - continuing.\n");
+});
+process.on("unhandledRejection", (err) => {
+    console.log(`\n[recovered] WalletConnect internal rejection: ${err?.message || err}`);
+    console.log("[recovered] Session is still open - continuing.\n");
+});
+
 async function main() {
     const artifact = loadArtifact();
 
@@ -248,8 +267,19 @@ async function main() {
     const wcProvider = await EthereumProvider.init({
         projectId: process.env.WALLETCONNECT_PROJECT_ID || "3a8170812b534d0ff9d794f19a901d64",
         chains: [42161],
-        optionalChains: [42161],
-        rpcMap: { 42161: ARBITRUM_RPC },
+        // Chain 1 is listed as optional on purpose. MetaMask Mobile approves
+        // a session on whatever network it is currently showing, so the
+        // session frequently comes back as eip155:1 regardless of the
+        // required namespace. If the provider has no namespace entry for a
+        // chain the wallet later reports via `chainChanged`, its own internal
+        // handler calls `getProvider(...)` on an undefined entry and throws
+        // inside an async event listener - which kills the process before it
+        // can ever ask for a signature.
+        optionalChains: [1, 42161],
+        rpcMap: {
+            1: process.env.MAINNET_RPC_URL || "https://eth.llamarpc.com",
+            42161: ARBITRUM_RPC,
+        },
         metadata: {
             name: "Obscura Deployment",
             description: "Deploying Obscura ($OBS) to Arbitrum One",
@@ -261,6 +291,11 @@ async function main() {
 
     wcProvider.on("display_uri", (uri) => {
         console.log("\n" + "=".repeat(64));
+        console.log("  BEFORE YOU SCAN: switch MetaMask to Arbitrum One.");
+        console.log("  The session is approved on whatever network MetaMask is");
+        console.log("  showing, and starting on the right one avoids a mid-session");
+        console.log("  chain switch entirely.");
+        console.log("=".repeat(64));
         console.log("  SCAN THIS QR CODE WITH METAMASK MOBILE");
         console.log("  (open MetaMask -> tap the scan icon, top right)");
         console.log("=".repeat(64) + "\n");

@@ -23,3 +23,6 @@ node_modules
 
 # Local dev server output
 server.log
+
+# WalletConnect session URI written by deploy.js
+.wc-uri.txt

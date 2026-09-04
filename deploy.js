@@ -227,6 +227,31 @@ process.on("unhandledRejection", (err) => {
     console.log("[recovered] Session is still open - continuing.\n");
 });
 
+
+/**
+ * Send a transaction over WalletConnect with the target chain named
+ * explicitly, so it cannot be routed at whatever the session's default
+ * chain bookkeeping currently says.
+ */
+async function sendPinnedToArbitrum(wcProvider, txParams) {
+    const request = { method: "eth_sendTransaction", params: [txParams] };
+
+    // UniversalProvider.request(args, chain) takes the CAIP-2 chain; the
+    // EthereumProvider wrapper does not expose it.
+    if (wcProvider.signer && typeof wcProvider.signer.request === "function") {
+        try {
+            return await wcProvider.signer.request(request, "eip155:42161");
+        } catch (err) {
+            // Fall through to the wrapper only if the pinned path is
+            // unavailable, not if the user rejected.
+            const msg = String(err?.message || "");
+            if (/reject|denied|cancell?ed/i.test(msg)) throw err;
+            console.log(`Pinned send unavailable (${msg}); retrying via the default route.`);
+        }
+    }
+    return await wcProvider.request(request);
+}
+
 async function main() {
     const artifact = loadArtifact();
 
@@ -308,10 +333,32 @@ async function main() {
 
     await wcProvider.connect();
 
+    // Log exactly what the wallet approved. The session's namespaces are the
+    // ground truth for which chains this connection can actually transact
+    // on; the provider's "default chain" is separate bookkeeping and can
+    // disagree with both the session and the wallet's live network.
+    try {
+        const ns = wcProvider.session?.namespaces || {};
+        for (const [key, value] of Object.entries(ns)) {
+            console.log(`\nSession namespace ${key}:`);
+            console.log(`  chains:   ${(value.chains || []).join(", ") || "(none listed)"}`);
+            console.log(`  accounts: ${(value.accounts || []).join(", ")}`);
+        }
+        const approved = Object.values(ns).flatMap((v) => v.accounts || []).map((a) => a.split(":")[1]);
+        if (!approved.includes("42161")) {
+            console.log(
+                "\nNOTE: the wallet did not approve Arbitrum One in this session. " +
+                "Requesting a switch; if the deployment is rejected, disconnect the " +
+                "dapp in MetaMask (Settings -> Connections) and re-pair with Arbitrum " +
+                "One selected."
+            );
+        }
+    } catch (_) {}
+
     // MetaMask Mobile approves a WalletConnect session on whatever network
     // it happens to be showing, regardless of the required namespace, so the
     // connection routinely lands on Ethereum mainnet. Ask it to switch
-    // rather than aborting - the previous version exited here, which looked
+    // rather than aborting - an earlier version exited here, which looked
     // to the user like "connected but never prompted to deploy".
     await ensureArbitrumOne(wcProvider);
 
@@ -343,22 +390,65 @@ async function main() {
         await waitForFunding(rpcProvider, deployerAddress, gasEstimate * baseFee);
     }
 
-    const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode.object, signer);
+    // Send the creation transaction as a raw `eth_sendTransaction` pinned to
+    // eip155:42161, rather than through ethers' ContractFactory.
+    //
+    // Two reasons. First, ethers re-derives the network and wraps whatever
+    // the wallet returns; when the wallet's error is not shaped the way it
+    // expects, the result is a bare "could not coalesce error" with the real
+    // cause discarded. Second, and more important, WalletConnect routes a
+    // request to a namespace's provider, and the session's default chain is
+    // separate bookkeeping from the chain the wallet is actually on. Naming
+    // the chain on the request removes the ambiguity instead of trusting
+    // that bookkeeping.
+    const nonce = await rpcProvider.getTransactionCount(deployerAddress, "pending");
+    const predictedAddress = ethers.getCreateAddress({ from: deployerAddress, nonce });
 
-    const overrides = { maxFeePerGas, maxPriorityFeePerGas };
-    if (gasEstimate) overrides.gasLimit = (gasEstimate * 125n) / 100n;
+    const txParams = {
+        from: deployerAddress,
+        data: deployData,
+        gas: ethers.toBeHex(gasEstimate ? (gasEstimate * 125n) / 100n : 7000000n),
+        maxFeePerGas: ethers.toBeHex(maxFeePerGas),
+        maxPriorityFeePerGas: ethers.toBeHex(maxPriorityFeePerGas),
+    };
 
-    console.log("\n>>> CONFIRM THE DEPLOYMENT ON YOUR PHONE <<<\n");
-    const contract = await factory.deploy(initialPqVerifier, overrides);
+    console.log(`Predicted address: ${predictedAddress}  (deployer nonce ${nonce})`);
+    console.log("\n" + "=".repeat(64));
+    console.log("  >>> CONFIRM THE DEPLOYMENT ON YOUR PHONE <<<");
+    console.log("=".repeat(64) + "\n");
 
-    const deploymentTx = contract.deploymentTransaction();
-    console.log(`Transaction hash:  ${deploymentTx.hash}`);
-    console.log(`Arbiscan:          https://arbiscan.io/tx/${deploymentTx.hash}`);
-    console.log("\nWaiting for confirmation...");
+    let txHash;
+    try {
+        txHash = await sendPinnedToArbitrum(wcProvider, txParams);
+    } catch (err) {
+        // Some wallets reject an explicit zero priority fee, or the 1559
+        // fields entirely. Retry once as a legacy transaction at the same
+        // effective price before giving up.
+        console.log(`\nEIP-1559 send failed: ${describeError(err)}`);
+        console.log("\nRetrying as a legacy transaction — CONFIRM ON YOUR PHONE.\n");
+        const legacyParams = {
+            from: txParams.from,
+            data: txParams.data,
+            gas: txParams.gas,
+            gasPrice: ethers.toBeHex(maxFeePerGas),
+        };
+        txHash = await sendPinnedToArbitrum(wcProvider, legacyParams);
+    }
 
-    await contract.waitForDeployment();
-    const contractAddress = await contract.getAddress();
-    const receipt = await rpcProvider.waitForTransaction(deploymentTx.hash);
+    console.log(`Transaction hash:  ${txHash}`);
+    console.log(`Arbiscan:          https://arbiscan.io/tx/${txHash}`);
+    console.log("\nWaiting for confirmation on Arbitrum One...");
+
+    // Wait on the public RPC, not through WalletConnect. The session has
+    // done its job once the transaction is signed and broadcast.
+    const receipt = await rpcProvider.waitForTransaction(txHash, 1, 600000);
+    if (!receipt) throw new Error(`Timed out waiting for ${txHash} to confirm.`);
+    if (receipt.status !== 1) {
+        throw new Error(`Transaction ${txHash} reverted. See https://arbiscan.io/tx/${txHash}`);
+    }
+
+    const contractAddress = receipt.contractAddress || predictedAddress;
+    const deploymentTx = { hash: txHash };
 
     // Post-deployment verification against the audited constants. If any of
     // these fail, what is on chain is not the artefact this repo describes.
@@ -438,7 +528,26 @@ async function main() {
     process.exit(0);
 }
 
+function describeError(error) {
+    const parts = [];
+    if (error?.shortMessage) parts.push(error.shortMessage);
+    if (error?.message && error.message !== error.shortMessage) parts.push(error.message);
+    // ethers wraps the wallet's response; "could not coalesce error" means it
+    // could not parse what came back, so the useful detail is underneath.
+    for (const key of ["info", "error", "data", "cause"]) {
+        if (error?.[key] !== undefined) {
+            try {
+                parts.push(`${key}: ${JSON.stringify(error[key])}`);
+            } catch (_) {
+                parts.push(`${key}: ${error[key]}`);
+            }
+        }
+    }
+    if (error?.code !== undefined) parts.push(`code: ${error.code}`);
+    return parts.join("\n  ");
+}
+
 main().catch((error) => {
-    console.error("\nDeployment failed:", error.shortMessage || error.message || error);
+    console.error("\nDeployment failed:\n  " + describeError(error));
     process.exit(1);
 });

@@ -1,0 +1,14 @@
+{
+  "network": "arbitrum-one",
+  "chainId": 42161,
+  "obscura": "0xa473BdD164F992717Bdbd5F7e10F168C7Ad5D7B0",
+  "pqcWotsVerifier": "0x3b0FF78dE8e75d1E829E2dae309E4838C47Fc780",
+  "initialPqVerifier": "0x0000000000000000000000000000000000000000",
+  "deployer": "0xBe53702c6f57aF155410f883f38f92414d39E3d5",
+  "transactionHash": "0xc54aa5bb1d708a4a89ad884bd72011b08296f677668456376cedf220424c3eda",
+  "blockNumber": 501735599,
+  "gasUsed": "5869144",
+  "effectiveGasPriceWei": "20014000",
+  "runtimeCodeSize": 23647,
+  "timestamp": "2026-09-04T17:28:36.761Z"
+}

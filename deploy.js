@@ -86,6 +86,128 @@ async function arbitrumMinimumFees(rpcProvider) {
     return { baseFee, maxFeePerGas, maxPriorityFeePerGas: 0n };
 }
 
+
+const ARBITRUM_ONE_HEX = "0xa4b1";
+const ARBITRUM_ONE_PARAMS = {
+    chainId: ARBITRUM_ONE_HEX,
+    chainName: "Arbitrum One",
+    nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+    rpcUrls: ["https://arb1.arbitrum.io/rpc"],
+    blockExplorerUrls: ["https://arbiscan.io"],
+};
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function currentChainId(wcProvider) {
+    try {
+        return BigInt(await wcProvider.request({ method: "eth_chainId" }));
+    } catch (_) {
+        return wcProvider.chainId ? BigInt(wcProvider.chainId) : 0n;
+    }
+}
+
+/**
+ * Drive the wallet onto Arbitrum One, then confirm it actually got there.
+ *
+ * Returns only when `eth_chainId` reports 42161. Everything downstream
+ * treats that as established fact, so this must not return optimistically
+ * on the back of a resolved `wallet_switchEthereumChain` promise - some
+ * wallets resolve it before the user has accepted.
+ */
+async function ensureArbitrumOne(wcProvider) {
+    let chainId = await currentChainId(wcProvider);
+    if (chainId === ARBITRUM_ONE) {
+        console.log("\nWallet is already on Arbitrum One.");
+        return;
+    }
+
+    console.log("\n" + "=".repeat(64));
+    console.log(`  WRONG NETWORK - wallet is on chain ${chainId}, need Arbitrum One (42161)`);
+    console.log("  Requesting the switch. APPROVE IT ON YOUR PHONE.");
+    console.log("=".repeat(64) + "\n");
+
+    try {
+        await wcProvider.request({
+            method: "wallet_switchEthereumChain",
+            params: [{ chainId: ARBITRUM_ONE_HEX }],
+        });
+    } catch (err) {
+        // 4902 = chain unknown to the wallet. Offer to add it, then switch.
+        const code = err?.code ?? err?.data?.originalError?.code;
+        if (code === 4902 || /unrecognized|unsupported|not exist/i.test(err?.message || "")) {
+            console.log("Wallet does not know Arbitrum One. Requesting to add it - approve on your phone.\n");
+            try {
+                await wcProvider.request({
+                    method: "wallet_addEthereumChain",
+                    params: [ARBITRUM_ONE_PARAMS],
+                });
+            } catch (addErr) {
+                console.log(`Add-chain request returned: ${addErr?.message || addErr}`);
+            }
+        } else {
+            console.log(`Switch request returned: ${err?.message || err}`);
+            console.log("If no prompt appeared, switch to Arbitrum One manually in MetaMask now.\n");
+        }
+    }
+
+    // Poll until the wallet reports Arbitrum One. This covers the manual
+    // path too: if the prompt never arrives, the user can switch by hand and
+    // this still proceeds.
+    const deadline = Date.now() + 5 * 60 * 1000;
+    let announced = false;
+    while (Date.now() < deadline) {
+        chainId = await currentChainId(wcProvider);
+        if (chainId === ARBITRUM_ONE) {
+            console.log("\nWallet is now on Arbitrum One. Continuing.\n");
+            return;
+        }
+        if (!announced) {
+            console.log("Waiting for the network switch (switch to Arbitrum One in MetaMask if you see no prompt)...");
+            announced = true;
+        }
+        await sleep(2000);
+    }
+
+    throw new Error(
+        `Timed out waiting for the wallet to switch to Arbitrum One (still on chain ${chainId}).`
+    );
+}
+
+
+/**
+ * Block until the deployer can actually pay for the deployment on Arbitrum
+ * One. Requires 2x the estimate as headroom for base-fee movement between
+ * this check and inclusion.
+ */
+async function waitForFunding(rpcProvider, address, estimatedCost) {
+    const required = estimatedCost * 2n;
+    let balance = await rpcProvider.getBalance(address);
+    if (balance >= required) return;
+
+    console.log("\n" + "=".repeat(64));
+    console.log("  INSUFFICIENT ETH ON ARBITRUM ONE");
+    console.log("=".repeat(64));
+    console.log(`  Address:  ${address}`);
+    console.log(`  Balance:  ${ethers.formatEther(balance)} ETH`);
+    console.log(`  Needed:   ~${ethers.formatEther(required)} ETH (2x the ${ethers.formatEther(estimatedCost)} ETH estimate)`);
+    console.log("");
+    console.log("  Bridge or send a little ETH to that address ON ARBITRUM ONE.");
+    console.log("  This script will pick it up automatically - leave it running.");
+    console.log("=".repeat(64) + "\n");
+
+    const deadline = Date.now() + 30 * 60 * 1000;
+    while (Date.now() < deadline) {
+        await sleep(10000);
+        balance = await rpcProvider.getBalance(address);
+        if (balance >= required) {
+            console.log(`Funded: ${ethers.formatEther(balance)} ETH. Continuing.\n`);
+            return;
+        }
+        process.stdout.write(".");
+    }
+    throw new Error("Timed out waiting for the deployer to be funded on Arbitrum One.");
+}
+
 async function main() {
     const artifact = loadArtifact();
 
@@ -151,14 +273,21 @@ async function main() {
 
     await wcProvider.connect();
 
+    // MetaMask Mobile approves a WalletConnect session on whatever network
+    // it happens to be showing, regardless of the required namespace, so the
+    // connection routinely lands on Ethereum mainnet. Ask it to switch
+    // rather than aborting - the previous version exited here, which looked
+    // to the user like "connected but never prompted to deploy".
+    await ensureArbitrumOne(wcProvider);
+
     const provider = new ethers.BrowserProvider(wcProvider);
     const network = await provider.getNetwork();
 
-    // Hard stop: never deploy this to anything but Arbitrum One.
+    // Re-verify after the switch. Never deploy to anything but Arbitrum One.
     if (network.chainId !== ARBITRUM_ONE) {
         throw new Error(
-            `Connected wallet is on chain ${network.chainId}, not Arbitrum One (42161). ` +
-            `Switch networks in MetaMask and re-run. Refusing to deploy.`
+            `Wallet is still on chain ${network.chainId}, not Arbitrum One (42161). ` +
+            `Refusing to deploy.`
         );
     }
 
@@ -172,12 +301,11 @@ async function main() {
     console.log(`ETH balance:       ${ethers.formatEther(balance)} ETH`);
     console.log("-".repeat(64));
 
-    if (gasEstimate && balance < gasEstimate * maxFeePerGas) {
-        console.log(
-            `\nWARNING: balance may not cover the worst case ` +
-            `(${ethers.formatEther(gasEstimate * maxFeePerGas)} ETH at the fee ceiling). ` +
-            `At the current base fee it needs ~${ethers.formatEther(gasEstimate * baseFee)} ETH.`
-        );
+    // A wallet that was sitting on Ethereum mainnet frequently has no ETH on
+    // Arbitrum at all. Wait for funding rather than letting the signature
+    // fail after the user has already approved it on their phone.
+    if (gasEstimate) {
+        await waitForFunding(rpcProvider, deployerAddress, gasEstimate * baseFee);
     }
 
     const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode.object, signer);

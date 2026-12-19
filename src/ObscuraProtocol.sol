@@ -163,6 +163,10 @@ contract Obscura is
 
     uint256 public constant BASE_PRICE = 1e12;
     uint256 public constant SLOPE = 1e6;
+    /// @notice IPFS URI for token image metadata.
+    ///         Set at construction as a constant (in creation bytecode only,
+    ///         does not increase runtime code size under EIP-170).
+    string public constant URI = "ipfs://bafybeiecpsmhrbrw75xd2did3fhwp4ybgetah7lu3v3wy6vgrogarbq2lq";
 
     /// @dev `2 * 1e18 * 1e18`: the trapezoid's halving, the price scale and
     ///      the OBS-wei scale, applied as one division so the integral

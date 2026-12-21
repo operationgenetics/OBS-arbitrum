@@ -1,0 +1,20 @@
+{
+  "name": "Obscura",
+  "symbol": "OBS",
+  "type": "ERC20",
+  "decimals": 18,
+  "description": "Obscura (OBS) on Arbitrum One: immutable, admin-less ERC-20 with a linear DAI bonding curve and on-chain WOTS+ post-quantum authorisation.",
+  "website": "https://github.com/operationgenetics/OBS-arbitrum",
+  "explorer": "https://arbiscan.io/token/0x57f77AeD5605Be539C055A56fB267D38d794Ec4A",
+  "status": "active",
+  "id": "0x57f77AeD5605Be539C055A56fB267D38d794Ec4A",
+  "links": [
+    {
+      "name": "github",
+      "url": "https://github.com/operationgenetics/OBS-arbitrum"
+    }
+  ],
+  "tags": [
+    "defi"
+  ]
+}

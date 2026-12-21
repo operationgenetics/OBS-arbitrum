@@ -1,29 +1,49 @@
 <!DOCTYPE html>
-<html lang='en'>
+<html lang="en">
 <head>
-    <meta charset='UTF-8'>
-    <title>Add OBS Token - Mobile QR</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Add OBS Token - Obscura</title>
     <style>
-        body { font-family: sans-serif; text-align: center; margin-top: 50px; background: #121212; color: #fff; }
-        button { background: #3366ff; color: white; border: none; padding: 15px 30px; font-size: 18px; border-radius: 12px; cursor: pointer; font-weight: bold; margin-bottom: 20px; }
+        body { font-family: sans-serif; text-align: center; margin: 40px; background: #121212; color: #fff; }
+        button { background: #3366ff; color: white; border: none; padding: 15px 30px; font-size: 18px; border-radius: 12px; cursor: pointer; font-weight: bold; margin: 10px; }
         button:hover { background: #254edb; }
-        p { color: #aaa; font-size: 16px; margin-bottom: 20px; }
+        p { color: #aaa; font-size: 16px; margin-bottom: 12px; }
         .qr-container { background: #fff; padding: 20px; display: inline-block; border-radius: 12px; margin-top: 10px; }
+        .addr { font-size: 13px; color: #8ab4ff; word-break: break-all; }
+        .small { font-size: 13px; color: #888; max-width: 720px; margin: 12px auto; }
     </style>
-    <script src='https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js'></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 </head>
 <body>
-    <h1>Obscura ($OBS) Mobile Injector</h1>
-    <p>Scan the QR code with your phone camera or MetaMask mobile browser:</p>
-    
-    <div class='qr-container' id='qrcode'></div>
-    
-    <div style='margin-top: 30px;'>
-        <button onclick='addOBS()'>Add OBS to MetaMask (Desktop)</button>
+    <h1>Obscura ($OBS)</h1>
+    <p>Add OBS on Arbitrum One to MetaMask.</p>
+    <p class="addr">Token: 0x57f77AeD5605Be539C055A56fB267D38d794Ec4A</p>
+    <img src="https://gateway.pinata.cloud/ipfs/bafybeiecpsmhrbrw75xd2did3fhwp4ybgetah7lu3v3wy6vgrogarbq2lq" alt="OBS logo" style="width:96px;height:96px;border-radius:16px;margin:12px auto;display:block;object-fit:cover;">
+
+    <div class="qr-container" id="qrcode"></div>
+
+    <div style="margin-top: 24px;">
+        <button onclick="addOBS()">Add OBS to MetaMask</button>
     </div>
+    <p class="small">This will switch to Arbitrum One (if needed) and prompt MetaMask to add OBS with its icon. MetaMask still requires your confirmation.</p>
 
     <script>
-        // Generate QR code for the current URL or your cloudshell preview
+        const OBS = {
+            address: '0x57f77AeD5605Be539C055A56fB267D38d794Ec4A',
+            symbol: 'OBS',
+            decimals: 18,
+            image: 'https://gateway.pinata.cloud/ipfs/bafybeiecpsmhrbrw75xd2did3fhwp4ybgetah7lu3v3wy6vgrogarbq2lq',
+        };
+
+        const ARBITRUM_ONE = {
+            chainId: '0xa4b1',
+            chainName: 'Arbitrum One',
+            nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+            rpcUrls: ['https://arb1.arbitrum.io/rpc'],
+            blockExplorerUrls: ['https://arbiscan.io'],
+        };
+
         const currentUrl = window.location.href;
         new QRCode(document.getElementById('qrcode'), {
             text: currentUrl,
@@ -34,25 +54,55 @@
             correctLevel: QRCode.CorrectLevel.H
         });
 
-        async function addOBS() {
-            if (typeof window.ethereum !== 'undefined') {
-                try {
-                    const success = await window.ethereum.request({
-                        method: 'wallet_watchAsset',
-                        params: {
-                            type: 'ERC20',
-                            options: {
-                                address: '0x0000000000000000000000000000000000000000',
-                                symbol: 'OBS',
-                                decimals: 18,
-                                image: 'https://ipfs.io/ipfs/bafybeiecpsmhrbrw75xd2did3fhwp4ybgetah7lu3v3wy6vgrogarbq2lq',
-                            },
-                        },
+        async function ensureArbitrum() {
+            const chainId = await window.ethereum.request({ method: 'eth_chainId' });
+            if (chainId === ARBITRUM_ONE.chainId) return;
+            try {
+                await window.ethereum.request({
+                    method: 'wallet_switchEthereumChain',
+                    params: [{ chainId: ARBITRUM_ONE.chainId }],
+                });
+            } catch (err) {
+                if (err && err.code === 4902) {
+                    await window.ethereum.request({
+                        method: 'wallet_addEthereumChain',
+                        params: [ARBITRUM_ONE],
                     });
-                    if (success) { alert('Success! OBS added to wallet.'); }
-                } catch (error) { alert('Error: ' + error.message); }
-            } else { alert('Please open this preview in a browser with MetaMask installed.'); }
+                } else {
+                    throw err;
+                }
+            }
         }
+
+        async function addOBS() {
+            if (typeof window.ethereum === 'undefined') {
+                alert('Open this page in MetaMask (mobile browser or desktop extension).');
+                return;
+            }
+            try {
+                await ensureArbitrum();
+                const wasAdded = await window.ethereum.request({
+                    method: 'wallet_watchAsset',
+                    params: {
+                        type: 'ERC20',
+                        options: OBS,
+                    },
+                });
+                if (wasAdded) {
+                    alert('OBS added to MetaMask.');
+                }
+            } catch (error) {
+                alert('Error: ' + (error && error.message ? error.message : error));
+            }
+        }
+
+        // Best-effort auto prompt when opened inside MetaMask browser.
+        window.addEventListener('load', () => {
+            if (typeof window.ethereum !== 'undefined') {
+                // Small delay so wallet injection is ready on mobile.
+                setTimeout(() => { addOBS().catch(() => {}); }, 800);
+            }
+        });
     </script>
 </body>
 </html>

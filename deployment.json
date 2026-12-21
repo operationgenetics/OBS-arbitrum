@@ -1,14 +1,14 @@
 {
   "network": "arbitrum-one",
   "chainId": 42161,
-  "obscura": "0x0EBa7906FbEF9cba9B18A25e407A004A7dd9eAc8",
-  "pqcWotsVerifier": "0x13C5E242e0dE4edB17Eba6eB466Fb8Cda6440c92",
-  "initialPqVerifier": "0x0000000000000000000000000000000000000000",
+  "obscura": "0x57f77AeD5605Be539C055A56fB267D38d794Ec4A",
+  "pqcWotsVerifier": "0x5158443984BC23AAEdcc920Ee39e3f2fEA1E4588",
+  "initialPqVerifier": "0xBe53702c6f57aF155410f883f38f92414d39E3d5",
   "deployer": "0xBe53702c6f57aF155410f883f38f92414d39E3d5",
-  "transactionHash": "0x7edd501cf94a22fd729ed89ce42dd1150185aa7178845cef7e28b284a4a06858",
-  "blockNumber": 534631598,
-  "gasUsed": "5911228",
-  "effectiveGasPriceWei": "20000000",
-  "runtimeCodeSize": 23807,
-  "timestamp": "2026-12-19T01:15:05.062Z"
+  "transactionHash": "0x37192dabbbecd9785c923de60f0dac37cfc87ea3f4773be7a32bfb0d4e5c0a73",
+  "blockNumber": 535436260,
+  "gasUsed": "5989524",
+  "effectiveGasPriceWei": "20006000",
+  "runtimeCodeSize": 23977,
+  "timestamp": "2026-12-21T18:22:59.584Z"
 }
